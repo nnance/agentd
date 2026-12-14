@@ -71,3 +71,25 @@ describe('board tool', () => {
     expect(r).toEqual({ isError: true, text: "error: wait isn't available in this tool" })
   })
 })
+
+describe('board tool: known gaps (verification pass)', () => {
+  // BUG: the send-limit check and the idempotency ordinal are read before `vb()` runs and the count
+  // is bumped after, so concurrent calls (harnesses do issue parallel tool calls) get the same key:
+  // the board returns the first message for the second, which reports success but posts nothing.
+  it.fails('concurrent sends each post their own message', async () => {
+    const t = tool({ sendsPerRun: 5 })
+    const [a, b] = await Promise.all([t.call(['reply', root, 'parallel one']), t.call(['reply', root, 'parallel two'])])
+    expect(a.isError || b.isError).toBe(false)
+    expect((await team.thread(root)).replies.map((m) => m.text)).toEqual(['parallel one', 'parallel two'])
+  })
+
+  // BUG: the tool's handle may post under `<agent>/`, which includes `<agent>/runs`, where the
+  // daemon's run records are the agent's own messages: the model can edit or delete them. An edited
+  // `items` list makes reconcile mark a message that doesn't exist, which stops the agent's loop.
+  it.fails('cannot edit or delete the daemon run records', async () => {
+    await team.createChannel('assistant/runs')
+    const record = await team.as('assistant').post('assistant/runs', { text: 'run record', noSync: true })
+    expect((await tool().call(['edit', record.id, 'tampered'])).isError).toBe(true)
+    expect((await tool().call(['delete', record.id])).isError).toBe(true)
+  })
+})

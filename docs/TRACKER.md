@@ -42,7 +42,7 @@ Done when: a post in a channel gets a reply in its thread; killing the daemon mi
 | P7 | `board` tool over MCP on a narrowed handle | done | `src/toolkit`: Streamable HTTP on 127.0.0.1, per-run path + bearer token; rejects `--as` and other identity flags; refuses blocking/admin commands; `sendsPerRun`; idempotency keys |
 | P8 | Run records in `<agent>/runs` | done | `src/runs/records.ts`: root per run key (`id: run-<key>`), labels for thread/key/status/session, settle reply with the final block. See `docs/architecture.md` |
 | P9 | End-to-end tests for the three "done when" criteria | done | A and C in `test/e2e.test.ts` (in-process); B and C-after-restart in `test/restart.test.ts` (daemon child process, SIGKILL) |
-| P10 | Independent verification pass | todo | |
+| P10 | Independent verification pass | done | A, B and C hold for the paths the tests cover; found message-loss windows around crashes, concurrent sends, run-record tampering, loop death on board errors, a hanging `initialize`. FU20 to FU25; known-bug tests are `it.fails` |
 
 ## Follow-ups
 
@@ -69,6 +69,12 @@ Found during the build. Add a row; do not fix out of scope.
 | FU17 | P5 | Without a sandbox (F2), the harness's own shell can open a `local()` board folder or `vb serve`'s token file and bypass the `board` tool's guards | todo |
 | FU18 | P5 | Harness stderr is dropped (only byte counts are logged at debug): keep a per-run log file for debugging | todo |
 | FU19 | P4 | A session that fails to open leaves the record `running` and the item unread; the loop skips it until the item changes. No retry backoff and no alert to the owner | todo |
+| FU20 | P10 | Messages lost around a crash: a repeated run reuses the interrupted key, so a reply to a message that arrived mid-run or while the daemon was down dedupes against the first reply; a crash between the settle label and the re-mark-unread step leaves mid-run messages read | todo |
+| FU21 | P10 | Concurrent `board` tool sends in one run get the same idempotency ordinal: the second returns the first message and is reported as sent | todo |
+| FU22 | P10 | The tool's handle can edit and delete the daemon's run records in `<agent>/runs`; a tampered `items` list stops the agent's loop at startup | todo |
+| FU23 | P10 | Any error outside a run (reconcile, `inbox.items`, `inbox.wait`, e.g. a `vb serve` restart) ends the agent's loop for good while the daemon keeps running | todo |
+| FU24 | P10 | `driver.open` has no timeout: a harness that never answers `initialize` wedges the agent, and SIGTERM then never completes | todo |
+| FU25 | P10 | Relative harness `args` resolve against the agent home (the harness's cwd), not the config's folder; the README example used one | todo |
 
 ## Future features
 

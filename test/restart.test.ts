@@ -135,4 +135,34 @@ describe('daemon as a child process', () => {
       clearInterval(keepAlive)
     }
   }, 60_000)
+  // BUG: the repeated run reuses the interrupted run's key, so its first send carries the same
+  // idempotency key as the first run's reply: the board returns that old reply, the model is told
+  // its answer was sent, and the message that arrived meanwhile is never answered. The same
+  // happens to a message that arrives mid-run if the daemon dies before settling.
+  it.fails('a message that arrives while the daemon is down after a crash mid-run gets an answer', async () => {
+    const dir = tempDir()
+    dirs.push(dir)
+    const keepAlive = setInterval(() => {}, 1000)
+    try {
+      const config = writeConfig(dir, 'reply-then-hang')
+      const d1 = await startDaemon(config)
+      const team = openTeam(dir)
+      const owner = team.as('owner')
+      const root = await owner.post('assistant/chat', 'first question')
+      await waitFor(() => mockLog(dir).some((e) => e.event === 'hanging'), 'run mid-turn', 30_000)
+      d1.child.kill('SIGKILL')
+      await d1.exited
+      await owner.reply(root.id, 'second question')
+      writeConfig(dir, 'reply')
+      const d2 = await startDaemon(config)
+      await waitFor(async () => (await runRecords(team, 'assistant')).every((l) => l['agentd.status'] !== 'running'), 'settled', 30_000)
+      await waitFor(async () => (await unreadCount(team, 'assistant')) === 0, 'items read', 30_000)
+      const replies = (await repliesBy(team, root.id, AGENT)).map((m) => m.text)
+      d2.child.kill('SIGTERM')
+      await d2.exited
+      expect(replies).toEqual(['ack: first question', 'ack: second question'])
+    } finally {
+      clearInterval(keepAlive)
+    }
+  }, 90_000)
 })

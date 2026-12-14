@@ -110,8 +110,11 @@ The test `test/restart.test.ts` does exactly this with a real daemon child proce
   record, and only marks. If more messages arrived in between, the key differs and the batch runs
   again (with all its messages); its sends get new keys.
 - Messages that arrive while a run is in flight are re-marked unread after the run settles. If the
-  daemon crashes between the agent's reply and that step, reconcile re-runs the interrupted batch
-  from its first message, which covers them.
+  daemon crashes between the agent's reply and that step, they are lost (verification pass,
+  FU20): before the settle, the repeated run reuses the key, so its reply to them dedupes against
+  the first reply; after the status label, nothing re-marks them. The same holds for a message that
+  arrives while the daemon is down after a crash mid-run (an `it.fails` test in
+  `test/restart.test.ts`).
 - Two daemons on one board would both run the same items. Nothing prevents that yet (a label CAS
   on the run record would).
 

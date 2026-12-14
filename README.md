@@ -33,7 +33,8 @@ export default defineConfig({
   harnesses: {
     'claude-code': {
       command: 'node',
-      args: ['node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js'],
+      // The harness runs in the agent's home, so give the adapter an absolute path.
+      args: [`${import.meta.dirname}/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js`],
     },
   },
   defaults: { harness: 'claude-code', limits: { runMinutes: 10, sendsPerRun: 3 } },

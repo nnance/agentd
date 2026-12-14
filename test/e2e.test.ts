@@ -5,6 +5,9 @@ import { board, type Board } from '@vercel/board'
 import { local } from '@vercel/board/backend-local'
 import { parseConfig } from '../src/config/index.ts'
 import { Daemon } from '../src/daemon.ts'
+import type { HarnessDriver } from '../src/harness/types.ts'
+import { RunRecords } from '../src/runs/records.ts'
+import { registerSchemas } from '../src/board/gateway.ts'
 import { silentLogger } from '../src/log.ts'
 import { mockLog, repliesBy, runRecords, tempDir, testConfig, unreadCount, waitFor, type MockMode } from './helpers.ts'
 
@@ -147,5 +150,82 @@ describe('daemon end to end (mock agent)', () => {
         else delete process.env[k]
       }
     }
+  })
+}, 60_000)
+
+describe('daemon end to end: verification pass', () => {
+  /** A board in a temp dir that outlives the daemons started on it (an in-process "restart"). */
+  function sharedBoard() {
+    const dir = tempDir()
+    const backend = local({ dir: join(dir, 'board') })
+    const team: Board = board({ backend })
+    const keepAlive = setInterval(() => {}, 1000)
+    const daemons: Daemon[] = []
+    cleanup.push(async () => {
+      for (const d of daemons) await d.stop()
+      clearInterval(keepAlive)
+      await backend.close()
+    })
+    const start = async (opts: { driver?: (agent: string) => HarnessDriver } = {}) => {
+      const d = new Daemon(parseConfig(testConfig(dir)), { log: silentLogger, board: { team, close: async () => {} }, cancelGraceMs: 500, ...opts })
+      daemons.push(d)
+      await d.start()
+      return d
+    }
+    return { dir, team, owner: team.as('owner'), start }
+  }
+
+  it('a session that fails to open is not retried in a loop: the item waits until it changes', async () => {
+    const { team, owner, start } = sharedBoard()
+    let opens = 0
+    const broken: HarnessDriver = {
+      id: 'broken',
+      contextFile: 'CLAUDE.md',
+      checkLogin: async () => 'unknown',
+      open: async () => {
+        opens++
+        throw new Error('harness would not start')
+      },
+    }
+    await start({ driver: () => broken })
+    const root = await owner.post('assistant/chat', 'anyone?')
+    await waitFor(() => opens === 1, 'first open')
+    await new Promise((r) => setTimeout(r, 1500))
+    expect(opens).toBe(1)
+    expect(await unreadCount(team, 'assistant')).toBe(1)
+    expect((await runRecords(team, 'assistant')).map((l) => l['agentd.status'])).toEqual(['running'])
+    await owner.reply(root.id, 'hello?') // the item changes: one more try
+    await waitFor(() => opens === 2, 'second open')
+    await new Promise((r) => setTimeout(r, 1000))
+    expect(opens).toBe(2)
+  })
+
+  it('a run settled just before a stop, but not yet marked, is only marked on restart (no second prompt)', async () => {
+    const { dir, team, owner, start } = sharedBoard()
+    const d1 = await start()
+    const root = await owner.post('assistant/chat', 'settle then stop')
+    await waitFor(async () => (await runRecords(team, 'assistant')).some((l) => l['agentd.status'] === 'sent'), 'settled')
+    await waitFor(async () => (await unreadCount(team, 'assistant')) === 0, 'read')
+    await d1.stop()
+    // The state a crash between settle and mark leaves: record settled, item unread.
+    await team.as('assistant').inbox.mark(root.id, { unread: true })
+    await start()
+    await waitFor(async () => (await unreadCount(team, 'assistant')) === 0, 'marked read on restart')
+    expect(mockLog(dir).filter((e) => e.event === 'prompt')).toHaveLength(1)
+    expect(await repliesBy(team, root.id, AGENT)).toHaveLength(1)
+  })
+
+  // BUG: any error in reconcile (or in the loop outside a run: inbox.wait, inbox.items) ends the
+  // agent's loop for good while the daemon keeps running. Here a `running` record names a message
+  // that doesn't exist (the model can write one: it may edit records in `<agent>/runs`).
+  it.fails('an error during reconcile does not stop the agent', async () => {
+    const { team, owner, start } = sharedBoard()
+    const handle = team.as('assistant')
+    await team.createChannel('assistant/runs')
+    await registerSchemas(team)
+    await new RunRecords(handle, 'assistant/runs', 'assistant').start({ key: 'f'.repeat(32), thread: '424242', items: ['424242'] })
+    await start()
+    const root = await owner.post('assistant/chat', 'still there?')
+    await waitFor(async () => (await repliesBy(team, root.id, AGENT)).length === 1, 'reply', 8000)
   })
 }, 60_000)
