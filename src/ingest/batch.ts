@@ -30,14 +30,16 @@ export interface Batch {
 }
 
 /**
- * A thread's batch: every message from `unreadFrom` on, in thread order, minus the agent's own.
+ * A thread's batch: every message from `unreadFrom` on, in thread order, minus the agent's own
+ * (and deleted ones).
  * The agent's own replies are left out so a run repeated after a crash (when its first reply may
  * already be on the board) gets the same batch, and so the same run key.
  */
 export function batchOf(thread: { message: MessageView; replies: MessageView[] }, unreadFrom: string | null, ownActor: string): Batch | null {
+  if (unreadFrom === null) return null
   const all = [thread.message, ...thread.replies]
-  const start = unreadFrom === null ? -1 : all.findIndex((m) => m.id === unreadFrom)
-  if (start < 0) return null
+  // Not in the page read: the thread is longer than the page, so the batch is the whole page.
+  const start = Math.max(0, all.findIndex((m) => m.id === unreadFrom))
   const items = all.slice(start).filter((m) => m.by.actor !== ownActor && !m.deleted).map((m) => m.id)
   if (items.length === 0) return null
   return { thread: thread.message.id, channel: thread.message.channel, items, last: items[items.length - 1]! }

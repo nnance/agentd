@@ -30,6 +30,9 @@ export type RunResult =
   | { status: Exclude<RunStatus, 'running' | 'interrupted'>; key: string; session: string; sends: number }
   | { status: 'nothing-new' | 'already-settled' | 'unsettled'; key?: string }
 
+/** Replies read per thread: the newest this many. Longer threads are a known gap. */
+const THREAD_PAGE = 200
+
 type TurnEnd = { kind: 'done'; stopReason: StopReason } | { kind: 'error'; error: unknown } | { kind: 'timeout' } | { kind: 'shutdown' }
 
 export class Runner {
@@ -41,7 +44,7 @@ export class Runner {
 
   async run(item: InboxItemView, signal: AbortSignal): Promise<RunResult> {
     const { profile, records } = this.o
-    const thread = await profile.handle.thread(item.thread)
+    const thread = await profile.handle.thread(item.thread, { limit: THREAD_PAGE })
     const batch = batchOf(thread, item.unreadFrom, profile.actor)
     if (!batch) {
       await profile.handle.inbox.mark(item.last.id)
@@ -115,7 +118,7 @@ export class Runner {
   private async markDone(thread: string, last: string) {
     const { handle, actor } = this.o.profile
     await handle.inbox.mark(last)
-    const t = await handle.thread(thread)
+    const t = await handle.thread(thread, { limit: THREAD_PAGE })
     const all = [t.message, ...t.replies]
     const i = all.findIndex((m) => m.id === last)
     const after = i < 0 ? undefined : all.slice(i + 1).find((m) => m.by.actor !== actor && !m.deleted)

@@ -41,7 +41,10 @@ describe('batchOf', () => {
   it('has nothing when nothing is unread or only own messages are', () => {
     expect(batchOf(thread, null, 'me')).toBeNull()
     expect(batchOf({ message: msg('2', 'me'), replies: [] }, '2', 'me')).toBeNull()
-    expect(batchOf(thread, '999', 'me')).toBeNull()
+  })
+
+  it('takes the whole page when the first unread is older than the page read', () => {
+    expect(batchOf(thread, '1', 'me')!.items).toEqual(['2', '5', '7'])
   })
 
   it('gives a repeated run the same batch after its own reply landed', () => {
