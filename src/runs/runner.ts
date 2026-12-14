@@ -1,0 +1,152 @@
+// One run: a thread's batch of unread messages, one harness turn, settled on the board.
+//   wake → batch → acknowledge → open session → prompt (a pointer) → supervise → settle → mark
+import type { InboxItemView } from '@vercel/board'
+import type { AgentProfile } from '../board/gateway.ts'
+import type { Limits } from '../config/index.ts'
+import type { HarnessDriver, HarnessSession } from '../harness/index.ts'
+import { allowAll, type StopReason } from '../harness/types.ts'
+import { batchOf, runKey } from '../ingest/batch.ts'
+import type { Logger } from '../log.ts'
+import { errorText } from '../log.ts'
+import { BoardTool } from '../toolkit/board-tool.ts'
+import type { Toolkit } from '../toolkit/server.ts'
+import { pointerPrompt } from './prompt.ts'
+import type { RunRecord, RunRecords, RunStatus } from './records.ts'
+
+export interface RunnerOptions {
+  profile: AgentProfile
+  records: RunRecords
+  driver: HarnessDriver
+  toolkit: Toolkit
+  home: string
+  systemPrompt: string
+  limits: Limits
+  log: Logger
+  /** After a cancel, how long the turn may take to wind down before its process is killed. */
+  cancelGraceMs?: number
+}
+
+export type RunResult =
+  | { status: Exclude<RunStatus, 'running' | 'interrupted'>; key: string; session: string; sends: number }
+  | { status: 'nothing-new' | 'already-settled' | 'unsettled'; key?: string }
+
+type TurnEnd = { kind: 'done'; stopReason: StopReason } | { kind: 'error'; error: unknown } | { kind: 'timeout' } | { kind: 'shutdown' }
+
+export class Runner {
+  private readonly o: RunnerOptions
+
+  constructor(options: RunnerOptions) {
+    this.o = options
+  }
+
+  async run(item: InboxItemView, signal: AbortSignal): Promise<RunResult> {
+    const { profile, records } = this.o
+    const thread = await profile.handle.thread(item.thread)
+    const batch = batchOf(thread, item.unreadFrom, profile.actor)
+    if (!batch) {
+      await profile.handle.inbox.mark(item.last.id)
+      return { status: 'nothing-new' }
+    }
+    const past = await records.forThread(batch.thread)
+    // A run a crash or shutdown interrupted keeps its key, even if more arrived since: its sends
+    // then dedupe against what it already sent.
+    const key = past.find((r) => r.status === 'running')?.key ?? runKey(profile.agent, batch.thread, batch.items)
+    const log = this.o.log.child({ run: key.slice(0, 12), thread: batch.thread })
+    if (past.some((r) => r.key === key && r.status !== 'running')) {
+      // Settled, but the daemon stopped before the mark: finish the mark only.
+      await this.markDone(batch.thread, batch.last)
+      log.info('run already settled; marked read')
+      return { status: 'already-settled', key }
+    }
+    const lastSession = past.find((r) => r.session)?.session
+    const record = await records.start({ key, thread: batch.thread, items: batch.items, ...(lastSession ? { session: lastSession } : {}) })
+    log.info('run started', { items: batch.items.length, resume: record.session ?? lastSession ?? null })
+    await profile.handle.typing(batch.thread, 'thinking').catch(() => {}) // acknowledgement; best effort
+
+    const tool = new BoardTool({ board: profile.toolHandle, runKey: key, sendsPerRun: this.o.limits.sendsPerRun, log })
+    const reg = this.o.toolkit.register(tool)
+    let session: HarnessSession | undefined
+    try {
+      session = await this.o.driver.open({
+        ...(record.session ?? lastSession ? { sessionId: record.session ?? lastSession } : {}),
+        cwd: this.o.home,
+        systemPrompt: this.o.systemPrompt,
+        mcpServers: [reg.mcpServer],
+        onUpdate: (u) => log.debug('session update', { kind: u.sessionUpdate }),
+        onPermission: async (r) => {
+          log.info('permission auto-approved', { tool: r.toolCall.title ?? r.toolCall.toolCallId })
+          return allowAll(r)
+        },
+      })
+      if (session.sessionId !== record.session) await records.setSession(record, session.sessionId)
+      log.info('session open', { session: session.sessionId, resumed: session.resumed })
+      const end = await this.supervise(session, pointerPrompt(batch), signal)
+      if (end.kind === 'shutdown') {
+        log.info('run interrupted by shutdown; items stay unread', { sends: tool.sends })
+        return { status: 'unsettled', key }
+      }
+      const status = end.kind === 'done' ? (tool.sends > 0 ? 'sent' : 'silent') : 'failed'
+      const error =
+        end.kind === 'timeout' ? `timed out after ${this.o.limits.runMinutes} min` : end.kind === 'error' ? errorText(end.error) : undefined
+      await this.settle(record, batch.thread, batch.last, {
+        status,
+        sends: tool.sends,
+        session: session.sessionId,
+        ...(end.kind === 'done' ? { stopReason: end.stopReason } : {}),
+        ...(error ? { error } : {}),
+      })
+      log.info('run settled', { status, sends: tool.sends, ...(error ? { error } : {}) })
+      return { status, key, session: session.sessionId, sends: tool.sends }
+    } finally {
+      reg.dispose()
+      await session?.close()
+    }
+  }
+
+  private async settle(record: RunRecord, thread: string, last: string, s: Parameters<RunRecords['settle']>[1]) {
+    await this.o.records.settle(record, s)
+    await this.markDone(thread, last)
+  }
+
+  /**
+   * Reads the thread up to the batch's newest message. The agent's own reply also marks the thread
+   * read, up to the reply, which swallows anything others wrote mid-run: make that unread again.
+   */
+  private async markDone(thread: string, last: string) {
+    const { handle, actor } = this.o.profile
+    await handle.inbox.mark(last)
+    const t = await handle.thread(thread)
+    const all = [t.message, ...t.replies]
+    const i = all.findIndex((m) => m.id === last)
+    const after = i < 0 ? undefined : all.slice(i + 1).find((m) => m.by.actor !== actor && !m.deleted)
+    if (after) await handle.inbox.mark(after.id, { unread: true })
+  }
+
+  /** Prompts and waits for the turn, the run's time limit, or shutdown, whichever comes first. */
+  private async supervise(session: HarnessSession, text: string, signal: AbortSignal): Promise<TurnEnd> {
+    const turn: Promise<TurnEnd> = session.prompt(text).then(
+      (r) => ({ kind: 'done', stopReason: r.stopReason }),
+      (error: unknown) => ({ kind: 'error', error }),
+    )
+    let timer: NodeJS.Timeout | undefined
+    let onAbort: (() => void) | undefined
+    const stop = new Promise<TurnEnd>((resolve) => {
+      timer = setTimeout(() => resolve({ kind: 'timeout' }), this.o.limits.runMinutes * 60_000)
+      onAbort = () => resolve({ kind: 'shutdown' })
+      if (signal.aborted) onAbort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+    })
+    try {
+      const end = await Promise.race([turn, stop])
+      if (end.kind === 'timeout' || end.kind === 'shutdown') {
+        await session.cancel()
+        // Give the turn a moment to end cleanly; `close()` kills the process after that.
+        await Promise.race([turn, new Promise((r) => setTimeout(r, this.o.cancelGraceMs ?? 3000))])
+      }
+      return end
+    } finally {
+      clearTimeout(timer)
+      if (onAbort) signal.removeEventListener('abort', onAbort)
+    }
+  }
+}

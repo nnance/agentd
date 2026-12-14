@@ -4,6 +4,14 @@
   "description": "A daemon that runs always-on AI agents with a Vercel Board inbox as their event queue",
   "private": false,
   "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
   "license": "UNLICENSED",
   "engines": {
     "node": ">=22.18"

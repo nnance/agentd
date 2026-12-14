@@ -1,0 +1,80 @@
+// Shared test helpers: temp dirs, a config that runs the mock agent, polling.
+import { mkdtempSync, readFileSync, existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { Board, MessageView } from '@vercel/board'
+import type { AgentdConfigInput } from '../src/config/index.ts'
+
+export const MOCK_AGENT = join(import.meta.dirname, 'mock-agent.ts')
+export const CLI = join(import.meta.dirname, '..', 'src', 'cli.ts')
+
+export function tempDir(prefix = 'agentd-test-'): string {
+  return mkdtempSync(join(tmpdir(), prefix))
+}
+
+export type MockMode = 'reply' | 'silent' | 'hang' | 'reply-then-hang' | 'impersonate' | 'spam' | 'slow'
+
+export function testConfig(dir: string, opts: { mode?: MockMode; runMinutes?: number; sendsPerRun?: number; debounceMs?: number } = {}): AgentdConfigInput {
+  return {
+    board: { name: 'test', dir: join(dir, 'board') },
+    owner: { actor: 'owner', timezone: 'UTC' },
+    harnesses: {
+      'claude-code': {
+        command: process.execPath,
+        args: [MOCK_AGENT, '--state', join(dir, 'mock-state.json'), '--log', join(dir, 'mock.log'), '--mode', opts.mode ?? 'reply'],
+      },
+    },
+    defaults: { harness: 'claude-code', limits: { runMinutes: opts.runMinutes ?? 1, sendsPerRun: opts.sendsPerRun ?? 5 } },
+    agents: { assistant: { instructions: 'You are a helpful test assistant.' } },
+    home: join(dir, 'agentd-home'),
+    debounceMs: opts.debounceMs ?? 0,
+  }
+}
+
+export interface MockEvent {
+  pid: number
+  event: string
+  sessionId?: string
+  text?: string
+  args?: string[]
+  isError?: boolean
+  env?: Record<string, boolean>
+  [k: string]: unknown
+}
+
+export function mockLog(dir: string): MockEvent[] {
+  const p = join(dir, 'mock.log')
+  if (!existsSync(p)) return []
+  return readFileSync(p, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as MockEvent)
+}
+
+export async function waitFor<T>(fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, label: string, timeoutMs = 20_000): Promise<T> {
+  const until = Date.now() + timeoutMs
+  let last: unknown
+  for (;;) {
+    try {
+      const v = await fn()
+      if (v) return v
+    } catch (e) {
+      last = e
+    }
+    if (Date.now() > until) throw new Error(`timed out waiting for ${label}${last ? `: ${String(last)}` : ''}`)
+    await new Promise((r) => setTimeout(r, 100))
+  }
+}
+
+/** The thread's replies written by `actor`. */
+export async function repliesBy(team: Board, thread: string, actor: string): Promise<MessageView[]> {
+  const t = await team.thread(thread)
+  return t.replies.filter((m) => m.by.actor === actor)
+}
+
+export async function unreadCount(team: Board, agent: string): Promise<number> {
+  return (await team.as(agent).inbox.items({ unread: true })).unread
+}
+
+/** The run records' labels in `<agent>/runs` (roots only, boot record excluded). */
+export async function runRecords(team: Board, agent: string): Promise<Record<string, string>[]> {
+  const page = await team.threads({ channel: `${agent}/runs`, limit: 100 })
+  return page.threads.map((t) => t.message.labels ?? {}).filter((l) => l['agentd.run'])
+}
