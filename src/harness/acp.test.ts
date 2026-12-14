@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { silentLogger } from '../log.ts'
@@ -6,7 +7,7 @@ import { AcpDriver } from './acp.ts'
 import { allowAll, type OpenRequest } from './types.ts'
 
 const mock = join(import.meta.dirname, '..', '..', 'test', 'mock-agent.ts')
-const dir = (await import('node:fs')).mkdtempSync(join((await import('node:os')).tmpdir(), 'agentd-acp-'))
+const dir = mkdtempSync(join(tmpdir(), 'agentd-acp-'))
 const driver = new AcpDriver({
   id: 'mock',
   contextFile: 'CLAUDE.md',

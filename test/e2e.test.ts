@@ -142,7 +142,10 @@ describe('daemon end to end (mock agent)', () => {
       const start = mockLog(dir).find((e) => e.event === 'start')!
       expect(start.env).toEqual({ anthropic: false, boardToken: false, vercelToken: false })
     } finally {
-      for (const k of ['ANTHROPIC_API_KEY', 'BOARD_TOKEN', 'VERCEL_TOKEN']) if (!(k in saved)) delete process.env[k]
+      for (const k of ['ANTHROPIC_API_KEY', 'BOARD_TOKEN', 'VERCEL_TOKEN']) {
+        if (k in saved) process.env[k] = saved[k]
+        else delete process.env[k]
+      }
     }
   })
 }, 60_000)
