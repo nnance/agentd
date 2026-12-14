@@ -10,7 +10,7 @@ Status key: `todo` · `doing` · `done` · `blocked` · `dropped`
 | Phase | Scope | Status |
 | --- | --- | --- |
 | 0 | Spikes: verify the design's assumptions | doing |
-| 1 | Prototype: one agent, inbox loop, ACP driver, `board` tool, run records, local board | todo |
+| 1 | Prototype: one agent, inbox loop, ACP driver, `board` tool, run records, local board | doing |
 | 2 | Core primitives: memory sync, timers, hosted board + Slack mirror, owner verification, send governor, dead-man switch | todo |
 | 3 | Delegation: work sessions and pool, `dispatch`, `ask_owner`, deferred approvals (agent swarms) | todo |
 | 4 | Operations: `setup`, `doctor`, `status`, service install, cost reporting | todo |
@@ -33,15 +33,15 @@ Done when: a post in a channel gets a reply in its thread; killing the daemon mi
 
 | ID | Item | Status | Notes |
 | --- | --- | --- | --- |
-| P1 | Project scaffold (TypeScript, tests, lint, CI) | done | TypeScript 7 strict ESM, vitest, `build`/`typecheck`/`test`; spikes in `spikes/`. No linter and no CI yet (FU6) |
-| P2 | Config loader (`agentd.config.ts`, `defineConfig`) | todo | |
-| P3 | Board gateway (profiles, channels, schemas) | todo | |
-| P4 | Inbox loop: wake, batch with debounce, acknowledge, settle | todo | |
-| P5 | ACP `HarnessDriver` for Claude Code: new and resume | todo | |
-| P6 | Mock ACP agent for tests | todo | |
-| P7 | `board` tool over MCP on a narrowed handle | todo | |
-| P8 | Run records in `<agent>/runs` | todo | |
-| P9 | End-to-end tests for the three "done when" criteria | todo | |
+| P1 | Project scaffold (TypeScript, tests, lint, CI) | done | TypeScript 7 strict ESM, vitest, `build`/`typecheck`/`test`; spikes in `spikes/`. CI workflow added in Phase 1 (unverified: can't run Actions from the build container); no linter yet (FU6) |
+| P2 | Config loader (`agentd.config.ts`, `defineConfig`) | done | `src/config`: zod schema, path-named errors, `.ts` config loaded by Node type stripping; `board.dir` or `board.url` |
+| P3 | Board gateway (profiles, channels, schemas) | done | `src/board/gateway.ts`: channels, `agentd-run@1`, one-time boot record (`id: agentd-boot`), follow `<agent>/`, narrowed tool handle |
+| P4 | Inbox loop: wake, batch with debounce, acknowledge, settle | done | `src/ingest`: list unread then `inbox.wait`; `arrived`/`woke` only; debounce; list is the truth, events are wake-ups; `typing` as the acknowledgement |
+| P5 | ACP `HarnessDriver` for Claude Code: new and resume | done | `src/harness`: generic `AcpDriver` (resume → load → new, system prompt append, allow-all, env stripping, kill on close) + `claude-code` driver. Real adapter exercised up to `initialize` only (by hand); everything else against the mock |
+| P6 | Mock ACP agent for tests | done | `test/mock-agent.ts`: modes reply, silent, hang, reply-then-hang, impersonate, spam, slow; calls the `board` tool over MCP; JSON-lines log for assertions |
+| P7 | `board` tool over MCP on a narrowed handle | done | `src/toolkit`: Streamable HTTP on 127.0.0.1, per-run path + bearer token; rejects `--as` and other identity flags; refuses blocking/admin commands; `sendsPerRun`; idempotency keys |
+| P8 | Run records in `<agent>/runs` | done | `src/runs/records.ts`: root per run key (`id: run-<key>`), labels for thread/key/status/session, settle reply with the final block. See `docs/architecture.md` |
+| P9 | End-to-end tests for the three "done when" criteria | done | A and C in `test/e2e.test.ts` (in-process); B and C-after-restart in `test/restart.test.ts` (daemon child process, SIGKILL) |
 | P10 | Independent verification pass | todo | |
 
 ## Follow-ups
@@ -50,15 +50,25 @@ Found during the build. Add a row; do not fix out of scope.
 
 | ID | Found in | Item | Status |
 | --- | --- | --- | --- |
-| FU1 | Board API spike | `vb()` accepts `--as <profile>` on a narrowed handle and posts as that profile: the `board` tool must reject `--as`/`--as=` (and `--url`, `--scope`) before calling `vb()` | todo |
-| FU2 | Board API spike | `vb()` `refuse` matches only top-level commands (`'inbox'`, not `'inbox mark'`): refuse `tail`, `wait`, `inbox`, `schedule`, `grants`, `sync`, `sources` in the agent tool | todo |
-| FU3 | S1 | Own `inbox.mark` wakes `inbox.wait` on `local()` (docs say it should not): ingest treats only `arrived`/`woke` as wake-ups; recheck on the hosted board | todo |
-| FU4 | S1 | At startup each profile must write once (boot record) and follow `<agent>/` before anything posts, or mentions and channel posts are lost | todo |
+| FU1 | Board API spike | `vb()` accepts `--as <profile>` on a narrowed handle and posts as that profile: the `board` tool must reject `--as`/`--as=` (and `--url`, `--scope`) before calling `vb()` | done: also `--avatar`, `--team`, `--name`, `--ensure` (no short forms in 0.81); tested |
+| FU2 | Board API spike | `vb()` `refuse` matches only top-level commands (`'inbox'`, not `'inbox mark'`): refuse `tail`, `wait`, `inbox`, `schedule`, `grants`, `sync`, `sources` in the agent tool | done: also `tasks` (`tasks run` runs a program), `channels`, `hooks`, `download`, … (`src/toolkit/argv.ts`) |
+| FU3 | S1 | Own `inbox.mark` wakes `inbox.wait` on `local()` (docs say it should not): ingest treats only `arrived`/`woke` as wake-ups; recheck on the hosted board | done locally; recheck on the hosted board (S2) |
+| FU4 | S1 | At startup each profile must write once (boot record) and follow `<agent>/` before anything posts, or mentions and channel posts are lost | done |
 | FU5 | S3 | `bypassPermissions` is refused when the daemon runs as root (no `IS_SANDBOX`): decide between a non-root service user and auto-answering `session/request_permission`; ask the owner (Q1) | todo |
-| FU6 | P1 | Add a linter and CI (GitHub Actions: typecheck, test) | todo |
+| FU6 | P1 | Add a linter and CI (GitHub Actions: typecheck, test) | doing: CI workflow added (install, typecheck, test, build), not yet seen running; no linter |
 | FU7 | S3 | Consider MCP-over-ACP (`type: 'acp'` MCP server, advertised by the adapter) for the `board` tool instead of an HTTP port; its SDK helper needs `@modelcontextprotocol/server` 2.x | todo |
-| FU8 | Board API spike | `local()` scheduler timers and in-process waits do not hold the event loop open; tests that wait on schedules need a keep-alive | todo |
+| FU8 | Board API spike | `local()` scheduler timers and in-process waits do not hold the event loop open; tests that wait on schedules need a keep-alive | done: `agentd start` and the tests hold the loop open |
 | FU9 | S3 | Verify on the host: logged-out error shape, resume across adapter restart, appended system prompt, HTTP MCP tool call, `settingSources` override via `_meta.claudeCode.options` | todo |
+| FU10 | P4 | The agent's own post in a thread marks the thread read up to that post (found in Phase 1, `local()`), which swallows messages others wrote mid-run and makes a crashed run's thread look done. Handled: after settling, later messages by others are marked unread again; at startup, `running` records are re-marked unread. Recheck on the hosted board | doing |
+| FU11 | P8 | Two daemons on one board would both run the same items: claim a run with a label CAS (`if: { 'agentd.status': null }`) on the run record | todo |
+| FU12 | P7 | The tool's handle can only read/post under `<agent>/`: the agent cannot answer an `@mention` in another channel | todo |
+| FU13 | P4 | A batch reads the newest 200 replies of a thread; page further for longer threads | todo |
+| FU14 | P5 | Call `checkLogin()` at startup / in `agentd doctor`; implement `agentd status` | todo |
+| FU15 | P8 | Exactly-once covers the n-th send of a repeated run only: if the repeated turn sends more or differently, those go out. Consider telling a repeated run what it already sent | todo |
+| FU16 | P2 | No automated test for `board.url` (`vb serve`); checked by hand once. `url` reaches `board()` via `BOARD_URL` on the daemon's process | todo |
+| FU17 | P5 | Without a sandbox (F2), the harness's own shell can open a `local()` board folder or `vb serve`'s token file and bypass the `board` tool's guards | todo |
+| FU18 | P5 | Harness stderr is dropped (only byte counts are logged at debug): keep a per-run log file for debugging | todo |
+| FU19 | P4 | A session that fails to open leaves the record `running` and the item unread; the loop skips it until the item changes. No retry backoff and no alert to the owner | todo |
 
 ## Future features
 
@@ -91,3 +101,6 @@ Found during the build. Add a row; do not fix out of scope.
 | 2026-12-14 | Board is the source of truth for memory; files are a cache |
 | 2026-12-14 | Full auto, no sandbox initially |
 | 2026-12-14 | Skills and user MCP servers come from the harness's own configuration; the daemon only injects its toolkit MCP server |
+| 2026-12-14 | Run key = hash(agent, thread, batch message IDs), reused from a `running` record; every send carries idempotency key `agentd-<key>-<n>`; interrupted runs repeat at startup (see `docs/architecture.md`) |
+| 2026-12-14 | The `board` tool takes `{ args: string[] }` (vb argv), not a command string, to avoid shell quoting |
+| 2026-12-14 | Cross-process tests share one `local()` folder between test and daemon (works; ~3 s wake latency) rather than `vb serve` |

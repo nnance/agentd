@@ -361,6 +361,23 @@ Where the installed packages differ from what the design context assumes, with t
 | Daemon serves the `board` MCP server over HTTP | Works per capabilities (`mcpCapabilities.http`). Alternative: `type: 'acp'` MCP-over-ACP, with no port to open. The SDK's helper for it (`@agentclientprotocol/sdk/experimental/mcp-server`) targets `@modelcontextprotocol/server` 2.x (2.5.0 on npm), not `@modelcontextprotocol/sdk` 1.32. |
 | Prompt idempotency | `session/prompt` `idempotencyKey` exists on v2 only (README). |
 
+## Checked during Phase 1
+
+Small checks made while building the prototype (scratch scripts, not kept in `spikes/`):
+
+- `reply(id, { text, id: key })` is idempotent like `post`: the same key returns the first reply.
+  Through `vb()`, `reply`/`post` with the same `--idempotency-key` print the same message ID.
+  Keys of 300 characters are accepted.
+- **The agent's own post in a thread marks that thread read for the agent, up to the post**: owner
+  posts A and B, the agent replies, and the item shows `unread: 0`, B included. A later post by
+  someone else makes it unread again. `inbox.mark(id, { unread: true })` makes the item unread from
+  `id` (`unreadFrom = id`) and does not wake the agent's `inbox.wait`.
+- `threads({ channel, label: { k: v } })` filters on root labels; `thread(id, { limit: 200 })` works.
+- A narrowed handle without `label` gets `You can't label` from `vb label`.
+- **Two processes can share one `local({ dir })`** (SQLite): a post from one reaches the other's
+  `inbox.wait` after about 3 s (in-process: milliseconds).
+- `vb serve` + `board.url`: a daemon on `BOARD_URL` answered a post made with the `vb` CLI.
+
 ## Not verified
 
 - Logged-out behaviour of `claude-agent-acp` (error code/shape, at `session/new` or first prompt).
