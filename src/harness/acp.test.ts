@@ -1,13 +1,13 @@
-import { mkdtempSync, readFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { tempDir } from '../../test/helpers.ts'
 import { silentLogger } from '../log.ts'
 import { AcpDriver } from './acp.ts'
 import { allowAll, type OpenRequest } from './types.ts'
 
 const mock = join(import.meta.dirname, '..', '..', 'test', 'mock-agent.ts')
-const dir = mkdtempSync(join(tmpdir(), 'agentd-acp-'))
+const dir = tempDir('agentd-acp-')
 const driver = new AcpDriver({
   id: 'mock',
   contextFile: 'CLAUDE.md',
@@ -60,5 +60,35 @@ describe('AcpDriver (mock agent)', () => {
   it('fails to open when the command does not exist', async () => {
     const bad = new AcpDriver({ id: 'x', contextFile: 'AGENTS.md', command: join(dir, 'nope'), args: [], log: silentLogger })
     await expect(bad.open(req())).rejects.toThrow(/ENOENT/)
+  })
+})
+
+describe('AcpDriver: a harness that never answers', () => {
+  // A mute "agent" that starts a grandchild, writes both pids, and never reads stdin.
+  const pidFile = join(dir, 'mute-pids.json')
+  const script = `const { spawn } = require('node:child_process');
+const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify([process.pid, g.pid]));
+setInterval(() => {}, 1000);`
+  const mute = (openTimeoutMs: number) =>
+    new AcpDriver({ id: 'mute', contextFile: 'CLAUDE.md', command: process.execPath, args: ['-e', script], log: silentLogger, openTimeoutMs, closeTimeoutMs: 200 })
+  const pids = () => JSON.parse(readFileSync(pidFile, 'utf8')) as number[]
+  const gone = async (ps: number[]) => {
+    for (let i = 0; i < 50 && ps.some(alive); i++) await new Promise((r) => setTimeout(r, 50))
+    return !ps.some(alive)
+  }
+
+  it('gives up after openTimeoutMs and kills the process and what it started', async () => {
+    const t0 = Date.now()
+    await expect(mute(700).open(req())).rejects.toThrow(/did not open a session within 700 ms/)
+    expect(Date.now() - t0).toBeLessThan(3000)
+    expect(await gone(pids())).toBe(true)
+  })
+
+  it('gives up when the signal aborts', async () => {
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 500)
+    await expect(mute(60_000).open({ ...req(), signal: ac.signal })).rejects.toThrow(/cancelled/)
+    expect(await gone(pids())).toBe(true)
   })
 })

@@ -13,6 +13,8 @@ export interface OpenRequest {
   systemPrompt: string
   mcpServers: McpServerConfig[]
   model?: string
+  /** Aborting gives up opening: the harness process is killed. */
+  signal?: AbortSignal
   onUpdate(u: SessionUpdate): void
   onPermission(r: PermissionRequest): Promise<PermissionDecision>
 }

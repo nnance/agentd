@@ -7,7 +7,9 @@ import { z } from 'zod'
 const name = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/, 'must be lowercase letters, digits and dashes, starting with a letter')
 
 const harness = z.object({
+  /** A program on PATH, or a path (relative to the config file's folder). */
   command: z.string().min(1),
+  /** Arguments; ones starting with ./ or ../ are paths relative to the config file's folder. */
   args: z.array(z.string()).default([]),
 })
 
@@ -63,8 +65,21 @@ export function parseConfig(input: unknown, baseDir = process.cwd()): AgentdConf
   }
   const c = r.data
   const abs = (p: string) => (isAbsolute(p) ? p : resolve(baseDir, p))
+  // The harness runs in the agent's home, so a relative path in its command line must be made
+  // absolute here: the command when it names a path, and args that start with ./ or ../.
+  const relPath = (p: string) => p.startsWith('./') || p.startsWith('../')
+  const harnesses = Object.fromEntries(
+    Object.entries(c.harnesses).map(([id, h]) => [
+      id,
+      h && {
+        command: h.command.includes('/') && !isAbsolute(h.command) ? abs(h.command) : h.command,
+        args: h.args.map((a) => (relPath(a) ? abs(a) : a)),
+      },
+    ]),
+  ) as typeof c.harnesses
   return {
     ...c,
+    harnesses,
     board: { ...c.board, ...(c.board.dir ? { dir: abs(c.board.dir) } : {}) },
     home: c.home ? abs(c.home) : join(homedir(), '.agentd'),
   }

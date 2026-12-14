@@ -1,7 +1,7 @@
-import { mkdtempSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { tempDir } from '../../test/helpers.ts'
 import { ConfigError, agentSettings, defineConfig, loadConfig, parseConfig } from './index.ts'
 
 const valid = () =>
@@ -33,6 +33,12 @@ describe('config', () => {
     expect(agentSettings(c, 'assistant')).toMatchObject({ harnessId: 'claude-code', limits: { runMinutes: 10, sendsPerRun: 3 } })
   })
 
+  it('resolves relative harness paths against the config folder (the harness runs in the agent home)', () => {
+    const c = parseConfig({ ...valid(), harnesses: { 'claude-code': { command: 'bin/acp', args: ['./node_modules/x/index.js', '../y.js', '--flag', 'plain'] } } }, '/base/cfg')
+    expect(c.harnesses['claude-code']).toEqual({ command: '/base/cfg/bin/acp', args: ['/base/cfg/node_modules/x/index.js', '/base/y.js', '--flag', 'plain'] })
+    expect(parseConfig(valid(), '/base').harnesses['claude-code']!.command).toBe('claude-agent-acp')
+  })
+
   it('requires exactly one of board.dir and board.url', () => {
     expect(errorOf({ ...valid(), board: { name: 'x' } })).toMatch(/board: set exactly one of `dir`/)
     expect(errorOf({ ...valid(), board: { name: 'x', dir: 'a', url: 'http://127.0.0.1:4100/api/board' } })).toMatch(/exactly one/)
@@ -61,7 +67,7 @@ describe('config', () => {
   })
 
   it('loads agentd.config.ts from disk', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'agentd-config-'))
+    const dir = tempDir('agentd-config-')
     const file = join(dir, 'agentd.config.ts')
     writeFileSync(file, `const c: Record<string, unknown> = ${JSON.stringify(valid())}\nexport default c\n`)
     const c = await loadConfig(file)
