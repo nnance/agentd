@@ -21,8 +21,11 @@ export const REFUSED_COMMANDS = [
 
 /** Commands that put a message on the board: counted against `sendsPerRun`, made idempotent. */
 export const SEND_COMMANDS = ['post', 'reply']
+/** Commands that change messages already on the board: also counted against `sendsPerRun`. */
+export const CHANGE_COMMANDS = ['edit', 'delete']
 
-export type Checked = { ok: true; command: string | undefined; send: boolean } | { ok: false; error: string }
+export type Kind = 'send' | 'change' | 'react' | 'other'
+export type Checked = { ok: true; command: string | undefined; kind: Kind } | { ok: false; error: string }
 
 export function checkArgv(argv: unknown): Checked {
   if (!Array.isArray(argv) || argv.length === 0 || !argv.every((a) => typeof a === 'string'))
@@ -33,7 +36,9 @@ export function checkArgv(argv: unknown): Checked {
   }
   const command = commandWord([...argv])
   if (command && REFUSED_COMMANDS.includes(command)) return { ok: false, error: `${command} isn't available in this tool` }
-  return { ok: true, command, send: command !== undefined && SEND_COMMANDS.includes(command) }
+  const kind: Kind =
+    command === undefined ? 'other' : SEND_COMMANDS.includes(command) ? 'send' : CHANGE_COMMANDS.includes(command) ? 'change' : command === 'react' ? 'react' : 'other'
+  return { ok: true, command, kind }
 }
 
 function forbiddenFlag(arg: string): string | undefined {

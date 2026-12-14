@@ -17,10 +17,12 @@ describe('checkArgv', () => {
   })
 
   it('allows text that merely mentions a flag, and ordinary commands', () => {
-    expect(checkArgv(['reply', '2', 'use --as owner to switch'])).toEqual({ ok: true, command: 'reply', send: true })
-    expect(checkArgv(['read', '2', '--json'])).toEqual({ ok: true, command: 'read', send: false })
-    expect(checkArgv(['post', 'assistant/chat', 'x'])).toMatchObject({ send: true })
-    expect(checkArgv(['react', '2', 'eyes'])).toMatchObject({ ok: true, send: false })
+    expect(checkArgv(['reply', '2', 'use --as owner to switch'])).toEqual({ ok: true, command: 'reply', kind: 'send' })
+    expect(checkArgv(['read', '2', '--json'])).toEqual({ ok: true, command: 'read', kind: 'other' })
+    expect(checkArgv(['post', 'assistant/chat', 'x'])).toMatchObject({ kind: 'send' })
+    expect(checkArgv(['react', '2', 'eyes'])).toMatchObject({ ok: true, kind: 'react' })
+    expect(checkArgv(['edit', '2', 'x'])).toMatchObject({ ok: true, kind: 'change' })
+    expect(checkArgv(['delete', '2'])).toMatchObject({ ok: true, kind: 'change' })
   })
 
   it('refuses blocking, admin and daemon-owned commands', () => {

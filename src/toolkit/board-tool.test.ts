@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { board, type Board } from '@vercel/board'
 import { local, type LocalBackend } from '@vercel/board/backend-local'
+import { toolCan } from '../board/gateway.ts'
 import { silentLogger } from '../log.ts'
 import { BoardTool } from './board-tool.ts'
 
@@ -8,7 +9,7 @@ let backend: LocalBackend
 let team: Board
 let root: string
 const AGENT = 'board:client:assistant'
-const narrowed = () => team.as('assistant', { can: { 'assistant/': ['read', 'post', 'react'] } })
+const narrowed = () => team.as('assistant', { can: toolCan('assistant') })
 const tool = (opts: { runKey?: string; sendsPerRun?: number } = {}) =>
   new BoardTool({ board: narrowed(), runKey: opts.runKey ?? 'k'.repeat(32), sendsPerRun: opts.sendsPerRun ?? 5, log: silentLogger })
 
@@ -66,27 +67,33 @@ describe('board tool', () => {
     expect((await t.call(['read', root])).isError).toBe(false) // reads are not limited
   })
 
+  it('counts edits and deletes against the limit, and caps reactions', async () => {
+    const t = tool({ sendsPerRun: 2 })
+    const id = (await t.call(['reply', root, 'one'])).text.trim()
+    expect((await t.call(['edit', id, 'one, edited'])).isError).toBe(false)
+    expect(await t.call(['delete', id])).toEqual({ isError: true, text: expect.stringMatching(/most allowed \(2\)/) })
+    for (let i = 0; i < 20; i++) await t.call(['react', root, i % 2 ? 'eyes' : 'tada'])
+    expect(t.reactions).toBe(20)
+    expect((await t.call(['react', root, 'eyes'])).text).toMatch(/at most 20 reactions/)
+  })
+
   it('refuses blocking commands without running them', async () => {
     const r = await tool().call(['wait', root])
     expect(r).toEqual({ isError: true, text: "error: wait isn't available in this tool" })
   })
 })
 
-describe('board tool: known gaps (verification pass)', () => {
-  // BUG: the send-limit check and the idempotency ordinal are read before `vb()` runs and the count
-  // is bumped after, so concurrent calls (harnesses do issue parallel tool calls) get the same key:
-  // the board returns the first message for the second, which reports success but posts nothing.
-  it.fails('concurrent sends each post their own message', async () => {
+describe('board tool: verification pass findings (fixed)', () => {
+  // Was a bug (FU21): concurrent calls got the same idempotency ordinal. Calls are now serialised.
+  it('concurrent sends each post their own message', async () => {
     const t = tool({ sendsPerRun: 5 })
     const [a, b] = await Promise.all([t.call(['reply', root, 'parallel one']), t.call(['reply', root, 'parallel two'])])
     expect(a.isError || b.isError).toBe(false)
     expect((await team.thread(root)).replies.map((m) => m.text)).toEqual(['parallel one', 'parallel two'])
   })
 
-  // BUG: the tool's handle may post under `<agent>/`, which includes `<agent>/runs`, where the
-  // daemon's run records are the agent's own messages: the model can edit or delete them. An edited
-  // `items` list makes reconcile mark a message that doesn't exist, which stops the agent's loop.
-  it.fails('cannot edit or delete the daemon run records', async () => {
+  // Was a bug (FU22): the tool's handle covered `<agent>/runs`. It now covers chat and events only.
+  it('cannot edit or delete the daemon run records', async () => {
     await team.createChannel('assistant/runs')
     const record = await team.as('assistant').post('assistant/runs', { text: 'run record', noSync: true })
     expect((await tool().call(['edit', record.id, 'tampered'])).isError).toBe(true)

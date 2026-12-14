@@ -93,8 +93,8 @@ export class Toolkit {
       const server = this.mcpServer(run.tool)
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
       res.on('close', () => {
-        void transport.close()
-        void server.close()
+        transport.close().catch(() => {})
+        server.close().catch(() => {})
       })
       await server.connect(transport)
       await transport.handleRequest(req, res, body)
