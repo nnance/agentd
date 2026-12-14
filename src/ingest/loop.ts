@@ -13,6 +13,8 @@ export interface InboxLoopOptions {
   onItem(item: InboxItemView, signal: AbortSignal): Promise<void>
   /** Called once at startup, before the inbox is first listed. */
   onStart?(): Promise<void>
+  /** Called once the inbox has been listed and the loop is about to wait or run. */
+  onListening?(): void
   /** How long one `inbox.wait` long-poll lasts before it is renewed. */
   waitTimeoutMs?: number
 }
@@ -41,6 +43,7 @@ export class InboxLoop {
     await this.o.onStart?.()
     let { items, cursor } = await this.unread()
     log.info('inbox loop started', { unread: items.length })
+    this.o.onListening?.()
     while (!signal.aborted) {
       const work = items.filter((i) => this.failed.get(i.thread) !== i.version)
       if (work.length === 0) {

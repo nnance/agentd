@@ -1,5 +1,5 @@
 // Shared test helpers: temp dirs, a config that runs the mock agent, polling.
-import { mkdtempSync, readFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Board, MessageView } from '@vercel/board'
@@ -8,8 +8,17 @@ import type { AgentdConfigInput } from '../src/config/index.ts'
 export const MOCK_AGENT = join(import.meta.dirname, 'mock-agent.ts')
 export const CLI = join(import.meta.dirname, '..', 'src', 'cli.ts')
 
+const created: string[] = []
+
+/** A new temp dir, removed after the test file by `removeTempDirs` (registered in test/setup.ts). */
 export function tempDir(prefix = 'agentd-test-'): string {
-  return mkdtempSync(join(tmpdir(), prefix))
+  const d = mkdtempSync(join(tmpdir(), prefix))
+  created.push(d)
+  return d
+}
+
+export function removeTempDirs(): void {
+  for (const d of created.splice(0)) rmSync(d, { recursive: true, force: true })
 }
 
 export type MockMode = 'reply' | 'silent' | 'hang' | 'reply-then-hang' | 'impersonate' | 'spam' | 'slow'

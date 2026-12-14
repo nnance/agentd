@@ -1,10 +1,12 @@
 // End-to-end in one process: a real daemon on a local board, the mock agent as the harness.
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { board, type Board } from '@vercel/board'
 import { local } from '@vercel/board/backend-local'
 import { parseConfig } from '../src/config/index.ts'
-import { Daemon } from '../src/daemon.ts'
+import { Daemon, type DaemonOptions } from '../src/daemon.ts'
+import { AcpDriver } from '../src/harness/acp.ts'
 import type { HarnessDriver } from '../src/harness/types.ts'
 import { RunRecords } from '../src/runs/records.ts'
 import { registerSchemas } from '../src/board/gateway.ts'
@@ -166,8 +168,15 @@ describe('daemon end to end: verification pass', () => {
       clearInterval(keepAlive)
       await backend.close()
     })
-    const start = async (opts: { driver?: (agent: string) => HarnessDriver } = {}) => {
-      const d = new Daemon(parseConfig(testConfig(dir)), { log: silentLogger, board: { team, close: async () => {} }, cancelGraceMs: 500, ...opts })
+    const start = async (opts: Partial<DaemonOptions> & { mode?: MockMode; team?: Board } = {}) => {
+      const { mode, team: t, ...rest } = opts
+      const d = new Daemon(parseConfig(testConfig(dir, mode ? { mode } : {})), {
+        log: silentLogger,
+        board: { team: t ?? team, close: async () => {} },
+        cancelGraceMs: 500,
+        retry: { initialMs: 50, maxMs: 200 },
+        ...rest,
+      })
       daemons.push(d)
       await d.start()
       return d
@@ -215,10 +224,8 @@ describe('daemon end to end: verification pass', () => {
     expect(await repliesBy(team, root.id, AGENT)).toHaveLength(1)
   })
 
-  // BUG: any error in reconcile (or in the loop outside a run: inbox.wait, inbox.items) ends the
-  // agent's loop for good while the daemon keeps running. Here a `running` record names a message
-  // that doesn't exist (the model can write one: it may edit records in `<agent>/runs`).
-  it.fails('an error during reconcile does not stop the agent', async () => {
+  // Was a bug (FU23): an error in reconcile ended the agent's loop for good.
+  it('an error during reconcile does not stop the agent', async () => {
     const { team, owner, start } = sharedBoard()
     const handle = team.as('assistant')
     await team.createChannel('assistant/runs')
@@ -227,5 +234,112 @@ describe('daemon end to end: verification pass', () => {
     await start()
     const root = await owner.post('assistant/chat', 'still there?')
     await waitFor(async () => (await repliesBy(team, root.id, AGENT)).length === 1, 'reply', 8000)
+    // The bad record was closed rather than left to fail every startup.
+    expect((await runRecords(team, 'assistant')).find((l) => l['agentd.thread'] === '424242')?.['agentd.status']).toBe('interrupted')
   })
+
+  it('an agent loop that hits a board error restarts after a backoff', async () => {
+    const { team, owner, start } = sharedBoard()
+    let failures = 3
+    const bind = (o: object, v: unknown) => (typeof v === 'function' ? v.bind(o) : v)
+    // The agent's handle fails `inbox.items` three times, as an unreachable board would.
+    const flaky = new Proxy(team, {
+      get(t, p) {
+        if (p !== 'as') return bind(t, Reflect.get(t, p))
+        return (name: string, opts?: object) => {
+          const h = t.as(name, opts as never)
+          if (opts) return h
+          return new Proxy(h, {
+            get(h2, p2) {
+              if (p2 !== 'inbox') return bind(h2, Reflect.get(h2, p2))
+              return new Proxy(h2.inbox, {
+                get(i, p3) {
+                  if (p3 === 'items' && failures > 0)
+                    return async () => {
+                      failures--
+                      throw new Error('board unavailable')
+                    }
+                  return bind(i, Reflect.get(i, p3))
+                },
+              })
+            },
+          })
+        }
+      },
+    })
+    await start({ team: flaky }) // resolves after the first (failed) attempt; it keeps retrying
+    await waitFor(() => failures === 0, 'three failed attempts')
+    const root = await owner.post('assistant/chat', 'back again?')
+    await waitFor(async () => (await repliesBy(team, root.id, AGENT)).length === 1, 'reply')
+  })
+
+  it('stop() is prompt while a harness never answers initialize, and leaves no process behind', async () => {
+    const { dir, owner, start } = sharedBoard()
+    const pidFile = join(dir, 'mute.json')
+    const script = `const g = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify([process.pid, g.pid])); setInterval(() => {}, 1000);`
+    const mute = new AcpDriver({ id: 'mute', contextFile: 'CLAUDE.md', command: process.execPath, args: ['-e', script], log: silentLogger, closeTimeoutMs: 300 })
+    const d = await start({ driver: () => mute })
+    await owner.post('assistant/chat', 'hello?')
+    const pids = await waitFor(() => existsSync(pidFile) && (JSON.parse(readFileSync(pidFile, 'utf8')) as number[]), 'harness started')
+    const t0 = Date.now()
+    await d.stop()
+    expect(Date.now() - t0).toBeLessThan(3000)
+    await waitFor(() => !pids.some(alive), 'harness processes gone', 3000)
+  })
+
+  // A crash at each point after the turn (simulated: the run freezes there, the daemon stops, a
+  // new daemon starts on the same board). A message that arrived mid-run and one that arrived
+  // while the daemon was down must both be covered by a settled run, and nothing left running.
+  for (const point of ['turn-ended', 'marked', 'remarked', 'outcome-written']) {
+    it(`no message is lost when the daemon dies at "${point}"`, async () => {
+      const { dir, team, owner, start } = sharedBoard()
+      let reached!: () => void
+      const atPoint = new Promise<void>((r) => (reached = r))
+      let release!: () => void
+      const released = new Promise<void>((r) => (release = r))
+      let hit = false
+      const d1 = await start({
+        mode: 'slow',
+        checkpoint: async (name) => {
+          if (name !== point || hit) return
+          hit = true
+          reached()
+          await released
+          throw new Error(`simulated crash at ${name}`)
+        },
+      })
+      const q1 = await owner.post('assistant/chat', 'first question')
+      await waitFor(() => mockLog(dir).some((e) => e.event === 'tool' && e.args?.[0] === 'read'), 'run reading')
+      const q2 = await owner.reply(q1.id, 'arrives mid-run')
+      await atPoint
+      const stopping = d1.stop()
+      release()
+      await stopping
+      const q3 = await owner.reply(q1.id, 'arrives while down')
+      await start({ mode: 'reply' })
+      await waitFor(async () => (await unreadCount(team, 'assistant')) === 0, 'items read')
+      await waitFor(async () => (await runRecords(team, 'assistant')).every((l) => l['agentd.status'] !== 'running'), 'nothing running')
+      const covered = new Set((await settledItems(team)).flat())
+      expect([q1.id, q2.id, q3.id].filter((id) => !covered.has(id))).toEqual([])
+      expect((await repliesBy(team, q1.id, AGENT)).length).toBeGreaterThanOrEqual(2)
+    })
+  }
 }, 60_000)
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** The batch items of every run record whose status is `sent` or `silent`. */
+async function settledItems(team: Board): Promise<string[][]> {
+  const page = await team.threads({ channel: 'assistant/runs', limit: 100 })
+  return page.threads
+    .filter((t) => ['sent', 'silent'].includes(t.message.labels?.['agentd.status'] ?? ''))
+    .map((t) => (t.message.blocks.find((b) => b.schema === 'agentd-run')?.data.items as string[] | undefined) ?? [])
+}

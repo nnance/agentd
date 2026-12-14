@@ -54,6 +54,7 @@ export interface Settlement {
 }
 
 function toRecord(m: MessageView): RunRecord | null {
+  if (m.deleted) return null
   const l = m.labels ?? {}
   const key = l[LABEL.key]
   const thread = l[LABEL.thread]
@@ -111,8 +112,12 @@ export class RunRecords {
     record.session = session
   }
 
-  /** The run's outcome: a reply carrying the final block, then the status label. */
-  async settle(record: RunRecord, s: Settlement): Promise<void> {
+  /**
+   * The run's outcome as a reply carrying the final block. The record stays `running` (by its
+   * label) until `setStatus`: the label is the last write of a run, so a crash before it makes the
+   * run repeat rather than lose anything.
+   */
+  async writeOutcome(record: RunRecord, s: Settlement): Promise<void> {
     const data: Record<string, unknown> = { run: record.key, agent: this.agent, thread: record.thread, status: s.status, sends: s.sends }
     if (s.session ?? record.session) data.session = s.session ?? record.session
     if (s.stopReason) data.stopReason = s.stopReason
@@ -122,7 +127,16 @@ export class RunRecords {
       noSync: true,
       text: `${s.status}${s.error ? `: ${s.error}` : ''}\n\n${block(RUN_SCHEMA, data)}`,
     })
-    await this.handle.label(record.id, { set: { [LABEL.status]: s.status } })
-    record.status = s.status
+  }
+
+  async setStatus(record: RunRecord, status: Settlement['status']): Promise<void> {
+    await this.handle.label(record.id, { set: { [LABEL.status]: status } })
+    record.status = status
+  }
+
+  /** `writeOutcome` then `setStatus`. */
+  async settle(record: RunRecord, s: Settlement): Promise<void> {
+    await this.writeOutcome(record, s)
+    await this.setStatus(record, s.status)
   }
 }

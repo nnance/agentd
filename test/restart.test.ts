@@ -135,11 +135,9 @@ describe('daemon as a child process', () => {
       clearInterval(keepAlive)
     }
   }, 60_000)
-  // BUG: the repeated run reuses the interrupted run's key, so its first send carries the same
-  // idempotency key as the first run's reply: the board returns that old reply, the model is told
-  // its answer was sent, and the message that arrived meanwhile is never answered. The same
-  // happens to a message that arrives mid-run if the daemon dies before settling.
-  it.fails('a message that arrives while the daemon is down after a crash mid-run gets an answer', async () => {
+  // Was a bug (FU20): the repeated run reused the interrupted run's key even though its batch had
+  // grown, so the answer to the new message deduped against the old reply.
+  it('a message that arrives while the daemon is down after a crash mid-run gets an answer', async () => {
     const dir = tempDir()
     dirs.push(dir)
     const keepAlive = setInterval(() => {}, 1000)

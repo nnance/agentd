@@ -11,7 +11,7 @@ import { errorText } from '../log.ts'
 import { BoardTool } from '../toolkit/board-tool.ts'
 import type { Toolkit } from '../toolkit/server.ts'
 import { pointerPrompt } from './prompt.ts'
-import type { RunRecord, RunRecords, RunStatus } from './records.ts'
+import type { RunRecords, RunStatus } from './records.ts'
 
 export interface RunnerOptions {
   profile: AgentProfile
@@ -24,6 +24,8 @@ export interface RunnerOptions {
   log: Logger
   /** After a cancel, how long the turn may take to wind down before its process is killed. */
   cancelGraceMs?: number
+  /** Test hook, called at named points after the turn: throwing there simulates a crash. */
+  checkpoint?: (name: string) => void | Promise<void>
 }
 
 export type RunResult =
@@ -44,26 +46,39 @@ export class Runner {
 
   async run(item: InboxItemView, signal: AbortSignal): Promise<RunResult> {
     const { profile, records } = this.o
+    if (item.first.channel === profile.channels.runs) {
+      // The daemon's own records channel never starts a run (a mention there, say).
+      await profile.handle.inbox.mark(item.last.id)
+      return { status: 'nothing-new' }
+    }
     const thread = await profile.handle.thread(item.thread, { limit: THREAD_PAGE })
     const batch = batchOf(thread, item.unreadFrom, profile.actor)
     if (!batch) {
       await profile.handle.inbox.mark(item.last.id)
       return { status: 'nothing-new' }
     }
-    const past = await records.forThread(batch.thread)
-    // A run a crash or shutdown interrupted keeps its key, even if more arrived since: its sends
-    // then dedupe against what it already sent.
-    const key = past.find((r) => r.status === 'running')?.key ?? runKey(profile.agent, batch.thread, batch.items)
+    // The key is the batch's: a run repeated after a crash with the same batch gets the same key,
+    // so its sends dedupe against what it already sent. If the batch grew (a message arrived
+    // mid-run or while the daemon was down), the key is new, so the new message gets an answer of
+    // its own: a possible duplicate answer to the old messages is preferred to a lost message.
+    const key = runKey(profile.agent, batch.thread, batch.items)
     const log = this.o.log.child({ run: key.slice(0, 12), thread: batch.thread })
+    const past = await records.forThread(batch.thread)
     if (past.some((r) => r.key === key && r.status !== 'running')) {
       // Settled, but the daemon stopped before the mark: finish the mark only.
       await this.markDone(batch.thread, batch.last)
       log.info('run already settled; marked read')
       return { status: 'already-settled', key }
     }
+    for (const stale of past.filter((r) => r.status === 'running' && r.key !== key)) {
+      // An interrupted run whose batch has since grown: this run covers its messages.
+      await records.settle(stale, { status: 'interrupted', sends: 0, error: 'superseded by a larger batch' })
+      log.info('interrupted run superseded', { superseded: stale.key.slice(0, 12) })
+    }
     const lastSession = past.find((r) => r.session)?.session
     const record = await records.start({ key, thread: batch.thread, items: batch.items, ...(lastSession ? { session: lastSession } : {}) })
-    log.info('run started', { items: batch.items.length, resume: record.session ?? lastSession ?? null })
+    const sessionId = record.session ?? lastSession
+    log.info('run started', { items: batch.items.length, resume: sessionId ?? null })
     await profile.handle.typing(batch.thread, 'thinking').catch(() => {}) // acknowledgement; best effort
 
     const tool = new BoardTool({ board: profile.toolHandle, runKey: key, sendsPerRun: this.o.limits.sendsPerRun, log })
@@ -71,10 +86,11 @@ export class Runner {
     let session: HarnessSession | undefined
     try {
       session = await this.o.driver.open({
-        ...(record.session ?? lastSession ? { sessionId: record.session ?? lastSession } : {}),
+        ...(sessionId ? { sessionId } : {}),
         cwd: this.o.home,
         systemPrompt: this.o.systemPrompt,
         mcpServers: [reg.mcpServer],
+        signal,
         onUpdate: (u) => log.debug('session update', { kind: u.sessionUpdate }),
         onPermission: async (r) => {
           log.info('permission auto-approved', { tool: r.toolCall.title ?? r.toolCall.toolCallId })
@@ -88,17 +104,24 @@ export class Runner {
         log.info('run interrupted by shutdown; items stay unread', { sends: tool.sends })
         return { status: 'unsettled', key }
       }
+      await this.checkpoint('turn-ended')
       const status = end.kind === 'done' ? (tool.sends > 0 ? 'sent' : 'silent') : 'failed'
       const error =
         end.kind === 'timeout' ? `timed out after ${this.o.limits.runMinutes} min` : end.kind === 'error' ? errorText(end.error) : undefined
-      await this.settle(record, batch.thread, batch.last, {
+      // Order matters for crashes: marks first, the status label last. Until the label says
+      // otherwise the record is `running`, and startup repeats the run.
+      await this.markDone(batch.thread, batch.last)
+      await records.writeOutcome(record, {
         status,
         sends: tool.sends,
         session: session.sessionId,
         ...(end.kind === 'done' ? { stopReason: end.stopReason } : {}),
         ...(error ? { error } : {}),
       })
-      log.info('run settled', { status, sends: tool.sends, ...(error ? { error } : {}) })
+      await this.checkpoint('outcome-written')
+      await records.setStatus(record, status)
+      if (end.kind === 'error') log.error('harness failed mid-turn; run settled as failed and its messages marked read', { sends: tool.sends, error })
+      else log.info('run settled', { status, sends: tool.sends, ...(error ? { error } : {}) })
       return { status, key, session: session.sessionId, sends: tool.sends }
     } finally {
       reg.dispose()
@@ -106,9 +129,8 @@ export class Runner {
     }
   }
 
-  private async settle(record: RunRecord, thread: string, last: string, s: Parameters<RunRecords['settle']>[1]) {
-    await this.o.records.settle(record, s)
-    await this.markDone(thread, last)
+  private async checkpoint(name: string) {
+    await this.o.checkpoint?.(name)
   }
 
   /**
@@ -118,11 +140,13 @@ export class Runner {
   private async markDone(thread: string, last: string) {
     const { handle, actor } = this.o.profile
     await handle.inbox.mark(last)
+    await this.checkpoint('marked')
     const t = await handle.thread(thread, { limit: THREAD_PAGE })
     const all = [t.message, ...t.replies]
     const i = all.findIndex((m) => m.id === last)
     const after = i < 0 ? undefined : all.slice(i + 1).find((m) => m.by.actor !== actor && !m.deleted)
     if (after) await handle.inbox.mark(after.id, { unread: true })
+    await this.checkpoint('remarked')
   }
 
   /** Prompts and waits for the turn, the run's time limit, or shutdown, whichever comes first. */

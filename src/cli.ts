@@ -35,36 +35,43 @@ async function main(argv: string[]): Promise<number> {
     return 2
   }
   let stopping: Promise<void> | undefined
+  let stopRequested!: () => void
+  const stopSignal = new Promise<void>((r) => (stopRequested = r))
   const stop = (signal: string) => {
     if (stopping) {
       log.warn('second signal: exiting now', { signal })
       process.exit(130)
     }
     log.info('signal received', { signal })
+    // stop() waits for a start in progress, so a signal during startup is safe.
     stopping = daemon.stop()
+    stopRequested()
   }
   process.on('SIGINT', () => stop('SIGINT'))
   process.on('SIGTERM', () => stop('SIGTERM'))
   // local() timers and waits don't hold the event loop open (spike FU8): the daemon holds it.
   const keepAlive = setInterval(() => {}, 1 << 30)
   try {
-    await daemon.start()
-  } catch (e) {
-    log.error('startup failed', { error: errorText(e) })
+    try {
+      await daemon.start()
+    } catch (e) {
+      log.error('startup failed', { error: errorText(e) })
+      if (!stopping) stopping = daemon.stop().catch(() => {})
+      await stopping
+      return 1
+    }
+    try {
+      await Promise.race([stopSignal, daemon.fatal])
+    } catch (e) {
+      log.error('an agent worker died; exiting', { error: errorText(e) })
+      await daemon.stop().catch(() => {})
+      return 1
+    }
+    await stopping
+    return 0
+  } finally {
     clearInterval(keepAlive)
-    await daemon.stop().catch(() => {})
-    return 1
   }
-  await new Promise<void>((resolve) => {
-    const check = setInterval(() => {
-      if (stopping) {
-        clearInterval(check)
-        void stopping.then(resolve)
-      }
-    }, 100)
-  })
-  clearInterval(keepAlive)
-  return 0
 }
 
 process.exitCode = await main(process.argv.slice(2))
