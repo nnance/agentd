@@ -33,8 +33,8 @@ export default defineConfig({
   harnesses: {
     'claude-code': {
       command: 'node',
-      // The harness runs in the agent's home, so give the adapter an absolute path.
-      args: [`${import.meta.dirname}/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js`],
+      // Paths starting with ./ or ../ resolve against this file's folder.
+      args: ['./node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js'],
     },
   },
   defaults: { harness: 'claude-code', limits: { runMinutes: 10, sendsPerRun: 3 } },
@@ -74,11 +74,12 @@ Logs are JSON lines on stderr (`AGENTD_LOG_LEVEL=debug` for more). Run records a
 
 - Config: `defineConfig`, validation with path-named errors, `agentd.config.ts` loader.
 - Board gateway: per agent, the `<agent>/chat|events|runs` channels, the `agentd-run@1` schema, a
-  one-time boot record (so `@agent` mentions resolve), a follow on `<agent>/`.
+  one-time boot record (so `@agent` mentions resolve), follows on `<agent>/chat` and `<agent>/events`.
 - Inbox loop: unread items first, then `inbox.wait`; wakes only on arrivals; debounce; one run per
   thread, serial per agent.
 - Runs: a pointer prompt; `sent` / `silent` / `failed` outcomes; `runMinutes` timeout with
-  `session/cancel`; `sendsPerRun`; run records in `<agent>/runs`; settle, then mark read.
+  `session/cancel`; `sendsPerRun`; run records in `<agent>/runs`; mark read, then settle.
+- Supervised agent workers: errors outside a run restart the loop with backoff.
 - One harness session per thread, its ID kept on the board, resumed across runs and restarts.
 - Exactly one reply when the daemon is killed mid-run and restarted: idempotent sends plus
   repeating interrupted runs at startup.
@@ -93,7 +94,7 @@ Logs are JSON lines on stderr (`AGENTD_LOG_LEVEL=debug` for more). Run records a
 ## Not implemented yet
 
 Memory, timers, policy, outbox, work sessions and ops (`src/memory`, `src/timers`, … are stubs);
-`agentd status` / `doctor`; a hosted board (S2); replying outside `<agent>/` channels; sandboxing;
+`agentd status` / `doctor`; a hosted board (S2); replying outside `<agent>/chat` and `<agent>/events`; sandboxing;
 a permission mode other than auto-approving every request (FU5). Tests never prompt the real
 Claude Code adapter: they use a mock ACP agent (`test/mock-agent.ts`); the real adapter was only
 started up to `initialize`.

@@ -35,7 +35,7 @@ Done when: a post in a channel gets a reply in its thread; killing the daemon mi
 | --- | --- | --- | --- |
 | P1 | Project scaffold (TypeScript, tests, lint, CI) | done | TypeScript 7 strict ESM, vitest, `build`/`typecheck`/`test`; spikes in `spikes/`. CI workflow added in Phase 1 (unverified: can't run Actions from the build container); no linter yet (FU6) |
 | P2 | Config loader (`agentd.config.ts`, `defineConfig`) | done | `src/config`: zod schema, path-named errors, `.ts` config loaded by Node type stripping; `board.dir` or `board.url` |
-| P3 | Board gateway (profiles, channels, schemas) | done | `src/board/gateway.ts`: channels, `agentd-run@1`, one-time boot record (`id: agentd-boot`), follow `<agent>/`, narrowed tool handle |
+| P3 | Board gateway (profiles, channels, schemas) | done | `src/board/gateway.ts`: channels, `agentd-run@1`, one-time boot record (`id: agentd-boot`), follow `<agent>/chat` and `<agent>/events` (was `<agent>/`, FU22), narrowed tool handle |
 | P4 | Inbox loop: wake, batch with debounce, acknowledge, settle | done | `src/ingest`: list unread then `inbox.wait`; `arrived`/`woke` only; debounce; list is the truth, events are wake-ups; `typing` as the acknowledgement |
 | P5 | ACP `HarnessDriver` for Claude Code: new and resume | done | `src/harness`: generic `AcpDriver` (resume → load → new, system prompt append, allow-all, env stripping, kill on close) + `claude-code` driver. Real adapter exercised up to `initialize` only (by hand); everything else against the mock |
 | P6 | Mock ACP agent for tests | done | `test/mock-agent.ts`: modes reply, silent, hang, reply-then-hang, impersonate, spam, slow; calls the `board` tool over MCP; JSON-lines log for assertions |
@@ -61,7 +61,7 @@ Found during the build. Add a row; do not fix out of scope.
 | FU9 | S3 | Verify on the host: logged-out error shape, resume across adapter restart, appended system prompt, HTTP MCP tool call, `settingSources` override via `_meta.claudeCode.options` | todo |
 | FU10 | P4 | The agent's own post in a thread marks the thread read up to that post (found in Phase 1, `local()`), which swallows messages others wrote mid-run and makes a crashed run's thread look done. Handled: after settling, later messages by others are marked unread again; at startup, `running` records are re-marked unread. Recheck on the hosted board | doing |
 | FU11 | P8 | Two daemons on one board would both run the same items: claim a run with a label CAS (`if: { 'agentd.status': null }`) on the run record | todo |
-| FU12 | P7 | The tool's handle can only read/post under `<agent>/`: the agent cannot answer an `@mention` in another channel | todo |
+| FU12 | P7 | The tool's handle can only read/post in `<agent>/chat` and `<agent>/events`: the agent cannot answer an `@mention` in another channel | todo |
 | FU13 | P4 | A batch reads the newest 200 replies of a thread; page further for longer threads | todo |
 | FU14 | P5 | Call `checkLogin()` at startup / in `agentd doctor`; implement `agentd status` | todo |
 | FU15 | P8 | Exactly-once covers the n-th send of a repeated run only: if the repeated turn sends more or differently, those go out. Consider telling a repeated run what it already sent | todo |
@@ -69,12 +69,15 @@ Found during the build. Add a row; do not fix out of scope.
 | FU17 | P5 | Without a sandbox (F2), the harness's own shell can open a `local()` board folder or `vb serve`'s token file and bypass the `board` tool's guards | todo |
 | FU18 | P5 | Harness stderr is dropped (only byte counts are logged at debug): keep a per-run log file for debugging | todo |
 | FU19 | P4 | A session that fails to open leaves the record `running` and the item unread; the loop skips it until the item changes. No retry backoff and no alert to the owner | todo |
-| FU20 | P10 | Messages lost around a crash: a repeated run reuses the interrupted key, so a reply to a message that arrived mid-run or while the daemon was down dedupes against the first reply; a crash between the settle label and the re-mark-unread step leaves mid-run messages read | todo |
-| FU21 | P10 | Concurrent `board` tool sends in one run get the same idempotency ordinal: the second returns the first message and is reported as sent | todo |
-| FU22 | P10 | The tool's handle can edit and delete the daemon's run records in `<agent>/runs`; a tampered `items` list stops the agent's loop at startup | todo |
-| FU23 | P10 | Any error outside a run (reconcile, `inbox.items`, `inbox.wait`, e.g. a `vb serve` restart) ends the agent's loop for good while the daemon keeps running | todo |
-| FU24 | P10 | `driver.open` has no timeout: a harness that never answers `initialize` wedges the agent, and SIGTERM then never completes | todo |
-| FU25 | P10 | Relative harness `args` resolve against the agent home (the harness's cwd), not the config's folder; the README example used one | todo |
+| FU20 | P10 | Messages lost around a crash: a repeated run reuses the interrupted key, so a reply to a message that arrived mid-run or while the daemon was down dedupes against the first reply; a crash between the settle label and the re-mark-unread step leaves mid-run messages read | done: the run key is always the batch's (a grown batch gets a new key and supersedes the interrupted record); marks happen before the status label, the run's last write. Crash-point sweep test + restart test |
+| FU21 | P10 | Concurrent `board` tool sends in one run get the same idempotency ordinal: the second returns the first message and is reported as sent | done: a run's tool calls are serialised |
+| FU22 | P10 | The tool's handle can edit and delete the daemon's run records in `<agent>/runs`; a tampered `items` list stops the agent's loop at startup | done: the tool handle covers `<agent>/chat` and `<agent>/events` only; the profile follows only those; deleted records are ignored; a bad record no longer stops reconcile |
+| FU23 | P10 | Any error outside a run (reconcile, `inbox.items`, `inbox.wait`, e.g. a `vb serve` restart) ends the agent's loop for good while the daemon keeps running | done: supervised workers restart with backoff; `board.url` handle re-opened; `agentd start` exits 1 if a worker dies |
+| FU24 | P10 | `driver.open` has no timeout: a harness that never answers `initialize` wedges the agent, and SIGTERM then never completes | done: open bounded by `openTimeoutMs` (60 s) and the shutdown signal; the harness's process group is killed |
+| FU25 | P10 | Relative harness `args` resolve against the agent home (the harness's cwd), not the config's folder; the README example used one | done: a command containing `/` and args starting with `./`/`../` resolve against the config's folder |
+| FU26 | fix pass | A harness that dies mid-turn settles the run `failed` and marks its messages read: they get no answer (logged at `error`). Decide a retry/alert policy (e.g. tell the owner on the board) in Phase 2 | todo |
+| FU27 | fix pass | The harness environment is a denylist: credentials other than the ones stripped (cloud keys, other API tokens in the daemon's env) pass through. Consider an allowlist | todo |
+| FU28 | fix pass | A signal that arrives while `agentd start` is still loading its config ends the process by the default handler (exit 143) rather than a clean exit 0; nothing has started by then | todo |
 
 ## Future features
 
