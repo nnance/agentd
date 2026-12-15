@@ -38,7 +38,7 @@ export class InboxLoop {
   }
 
   private async loop(signal: AbortSignal): Promise<void> {
-    const { handle, log } = this.o
+    const { log } = this.o
     // A new process's `wait` with no cursor starts from "now" (spike S1): list what is unread first.
     await this.o.onStart?.()
     let { items, cursor } = await this.unread()
@@ -47,7 +47,7 @@ export class InboxLoop {
     while (!signal.aborted) {
       const work = items.filter((i) => this.failed.get(i.thread) !== i.version)
       if (work.length === 0) {
-        const ev = await handle.inbox.wait({ after: cursor }, { timeout: this.o.waitTimeoutMs ?? 60_000, signal })
+        const ev = await this.wait(cursor, this.o.waitTimeoutMs ?? 60_000, signal)
         if (ev) cursor = ev.cursor
         if (!isWake(ev)) continue
         cursor = await this.settleDown(cursor, signal)
@@ -75,9 +75,25 @@ export class InboxLoop {
   private async settleDown(cursor: string, signal: AbortSignal): Promise<string> {
     if (this.o.debounceMs <= 0) return cursor
     for (;;) {
-      const ev = await this.o.handle.inbox.wait({ after: cursor }, { timeout: this.o.debounceMs, signal })
+      const ev = await this.wait(cursor, this.o.debounceMs, signal)
       if (!ev) return cursor
       cursor = ev.cursor
+    }
+  }
+
+  /**
+   * One `inbox.wait`, on a signal of its own linked to the loop's. The board may leave a listener
+   * on the signal it is given; on the loop's long-lived signal those would pile up, one per wait.
+   */
+  private async wait(after: string, timeout: number, signal: AbortSignal) {
+    const own = new AbortController()
+    const abort = () => own.abort()
+    signal.addEventListener('abort', abort, { once: true })
+    if (signal.aborted) own.abort()
+    try {
+      return await this.o.handle.inbox.wait({ after }, { timeout, signal: own.signal })
+    } finally {
+      signal.removeEventListener('abort', abort)
     }
   }
 
