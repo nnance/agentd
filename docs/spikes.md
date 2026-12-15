@@ -285,7 +285,9 @@ needs a clean host (S3 on the host).**
 
 - **Spawn:** `claude-agent-acp` (bin) or `node <pkg>/dist/index.js`, stdio, ACP v1 unless the
   client asks for v2 (`CLAUDE_AGENT_ACP_PROTOCOL=v1|v2|auto`). It runs the Claude CLI bundled in
-  `@anthropic-ai/claude-agent-sdk-linux-x64` (installed as a dependency); `CLAUDE_CODE_EXECUTABLE`
+  the platform package of `@anthropic-ai/claude-agent-sdk` that npm installs for the host
+  (`…-linux-x64` in the build container, `…-darwin-arm64` on an Apple Silicon Mac; all platforms
+  are optional dependencies in the lock file); `CLAUDE_CODE_EXECUTABLE`
   names another (Claude Code 2.1.328 or newer). `CLAUDE_AGENT_LOGS=<dir>` writes `agent.log`.
   It ships its own nested `@agentclientprotocol/sdk` 2.14.0. Closing its stdin makes it exit 0;
   killing it mid-write logs an EPIPE.
@@ -377,6 +379,34 @@ Small checks made while building the prototype (scratch scripts, not kept in `sp
 - **Two processes can share one `local({ dir })`** (SQLite): a post from one reaches the other's
   `inbox.wait` after about 3 s (in-process: milliseconds).
 - `vb serve` + `board.url`: a daemon on `BOARD_URL` answered a post made with the `vb` CLI.
+  `vb serve` writes its token to `$HOME/.config/board/local/<hash>.json` (`{ url, token, handle }`);
+  over it, a profile's `by.actor` is `local:user:<user>+<profile>`.
+
+## Checked in the code review (claude-agent-acp 0.117 source, no model turns)
+
+- **Turn failures:** auth required is `RequestError.authRequired()` (`-32000`). An
+  `error_during_execution` result fails the turn with `-32003` "Quota exceeded" when a quota is
+  exceeded (`data: { errorKind: 'rate_limit', resetsAt?, rateLimit }`), else `-32603` with
+  `data.errorKind` (`rate_limit`, `overloaded`, `authentication_failed`, `oauth_org_not_allowed`,
+  `billing_error`, `account_on_hold`, `verification_required`, `cloud_credential_error`,
+  `invalid_request`). Budget and turn limits (`error_max_budget_usd`, `error_max_turns`) fail the
+  same way. CLI text asking to "run /login" means a missing or expired login.
+- **Modes:** `session/new` (and resume/load) return `modes: { currentModeId, availableModes }`.
+  `session/set_mode { modeId }` rejects a mode the session doesn't offer (`invalidParams`).
+  `bypassPermissions` is offered only when `!IS_ROOT || IS_SANDBOX`, settings don't disable it,
+  and `_meta.claudeCode.options.allowDangerouslySkipPermissions` isn't `false`. A `permissionMode`
+  in `_meta.claudeCode.options` is overridden by the adapter's own, so set_mode is the way.
+- **`_meta.claudeCode.options`** is spread over the adapter's SDK options after its
+  `settingSources: ['user', 'project', 'local']`, so `settingSources` there replaces it; `env`
+  there is added to the session's environment.
+- **ExitPlanMode options** (`permissions/options`): `exit-plan-bypass`, `exit-plan-auto`,
+  `exit-plan-accept-edits` (kind `allow_always`), `exit-plan-default` ("Yes, manually approve
+  edits", kind `allow_once`: puts the session in `default`, the asking mode), `reject`. Ordinary
+  tools: `allow-once`, `allow-with-updates`, `reject`.
+- **Login commands:** `claude-agent-acp --cli <args>` runs the bundled Claude CLI with the args;
+  the adapter's own status probe is `auth status --json`, its terminal login
+  `--cli auth login --claudeai`. `auth/status` answers `{ state: 'authenticated' |
+  'unauthenticated' | 'unknown', … }`.
 
 ## Not verified
 

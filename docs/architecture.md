@@ -38,22 +38,27 @@ Three rules hold throughout:
    session's working directory).
 5. **Reconcile:** every run record still labelled `agentd.status=running` is a run that a crash or
    a shutdown interrupted. Mark its first batched message unread again (`inbox.mark(id, { unread:
-   true })`), so the run repeats (see below). A record that can't be repeated is closed as
-   `interrupted`; it never stops the agent.
+   true })`), so the run repeats (see below). A record that can never repeat (no items, or the
+   board says its message is gone) is closed as `interrupted`; any other error is the board's: it
+   is thrown, the worker restarts after a backoff, and the record stays `running`.
+5a. **Login check** (once per agent, in the background): start the harness, `initialize`, and ask
+   `auth/status` when advertised; never a prompt. `unauthenticated` is logged at `error` level
+   with a pointer to the README; `ok` / `unknown` at `info`.
 6. List unread items (all pages), then `inbox.wait` from that page's cursor. A new process's
    `wait` without a cursor starts from "now", so the list must come first.
 
 ## The loop
 
-- Wait (`inbox.wait`, 60 s long-polls, renewed). Only `change: 'arrived' | 'woke'` is a wake-up:
+- Wait (`inbox.wait`, 60 s long-polls, renewed; each wait gets an `AbortSignal` of its own,
+  linked to the daemon's and unlinked afterwards, so long-polls leave no listeners behind). Only `change: 'arrived' | 'woke'` is a wake-up:
   the agent's own `mark` also wakes `wait` on `local()` (`change: 'read'`).
 - Debounce: keep reading events until none has come for `debounceMs` (default 3 s; tests use 0).
 - Re-list unread items. **The list is the truth; events are only wake-ups.** Items are threads, so
   pending work is already grouped by thread: one run per thread, oldest activity first, one at a
   time per agent.
 - After the runs, re-list. A run that throws before it settles leaves its item unread; the loop
-  skips that item until its `version` changes (something new arrives), so a broken harness cannot
-  spin.
+  skips that item until its `version` changes (something new arrives), so a broken run cannot
+  spin. An agent that cannot run at all (below, "Outages") is not this case: it backs off.
 
 ## A run
 
@@ -71,25 +76,62 @@ read thread → batch → run key → (already settled? mark only) → running r
   same batch gets the same key; a batch that has grown (a message arrived mid-run or while the
   daemon was down) gets a new one, and the older `running` record of the thread is closed as
   `interrupted` ("superseded").
-- **Run record:** a root message in `<agent>/runs`, posted with idempotency id `run-<key>`, with an
+- **Run record:** a root message in `<agent>/runs`, posted with idempotency id `run-<key>` (a
+  later attempt at the same batch, after an outage or an interruption: `run-<key>-<n>`), with an
   `agentd-run@1` block (`status: running`, the batch IDs) and labels `agentd.run` (key),
   `agentd.thread`, `agentd.status`, and once the session is open, `agentd.session`. Settling
-  replies to it with the final block (`sent | silent | failed`, sends, stop reason, error), then
-  sets the status label. Deleted or unlabelled records are ignored.
+  replies to it with the final block (`sent | silent | failed | interrupted`, sends, stop reason,
+  reason, error), then sets the status label and `agentd.reason` in one write. Deleted or
+  unlabelled records are ignored. A batch counts as settled by a `sent` or `silent` record, or a
+  `failed` one whose reason is not an outage (`auth`, `limit`, `harness`); `interrupted` never
+  settles it.
 - **Prompt:** a pointer, not the content: channel, thread ID, new message IDs, and how to read and
   reply with the `board` tool. The system prompt (ACP `systemPrompt`, `append` mode, when the agent
   advertises it) says the session's output reaches nobody.
-- **Outcomes:** `sent` (≥ 1 successful send), `silent` (turn ended, nothing sent), `failed` (the
-  turn errored or hit `runMinutes`; the session is cancelled with `session/cancel`, then the
-  process is killed after a grace period). Failed runs are settled and marked too, so they don't
-  repeat forever; a harness that dies mid-turn is logged at `error` level, and its messages get no
-  answer (FU26). A failure to *open* the session (including the open timeout, 60 s by default) is
-  not settled: the record stays `running` and the items unread.
+- **Outcomes** (status, reason):
+  - `sent`: at least one send went through.
+  - `silent`: the turn ended (`end_turn`) and nothing was sent; reason `no-tool-call` (and a
+    warning) if the model never called the `board` tool at all.
+  - `failed`, `stop:refusal|max_tokens|max_turn_requests`: the turn ended early and sent nothing
+    (warning). Marked read: repeating would likely end the same way.
+  - `failed`, `timeout`: `runMinutes` passed; the session is cancelled with `session/cancel`, then
+    its process is killed after a grace period.
+  - `failed`, `error`: the turn failed for a reason that is not an outage (an invalid request, an
+    internal error). Marked read.
+  - `failed`, `auth|limit|harness`: an outage (below). **Not** marked read.
 - **Mark, before the status label:** `inbox.mark(<newest batch message>)`. Then, because the
   agent's own reply marks the thread read up to the reply (board behaviour found in Phase 1),
   anything others wrote after the batch is marked unread again, so it gets its own run. Only then
   the outcome block and, last, the status label: until the label changes, the record is `running`
   and startup repeats the run.
+
+## Outages
+
+A turn can fail for reasons that have nothing to do with the messages: the harness is not logged
+in, a usage or rate limit, the harness won't start or dies. Those must not cost a message.
+`classifyError` (`src/harness/errors.ts`) sorts errors from opening a session and from a turn,
+using claude-agent-acp 0.117's shapes:
+
+| Category | From |
+|---|---|
+| `auth` | JSON-RPC `-32000` (auth required); `-32603` with `data.errorKind` `authentication_failed`, `oauth_org_not_allowed`, `verification_required`, `cloud_credential_error`, `account_on_hold`; "run /login" in the message |
+| `limit` | `-32003` (quota exceeded); `errorKind` `rate_limit`, `overloaded`, `billing_error` |
+| `harness` | the process could not start (spawn errors), did not open a session within `openTimeoutMs`, any other error while opening, the process ended mid-turn; and a turn that ended normally although the session never made a single request to its `board` MCP server (it started without it) |
+| `error` | anything else during a turn |
+
+For `auth`, `limit` and `harness` the run:
+
+1. marks the batch's first message unread again (a reply sent before the failure marked the thread
+   read), and closes the record as `failed` with the category (the record keeps no error text: the
+   runs channel is visible to the whole board team);
+2. returns `unavailable`. The agent's worker then waits before its next run: 30 s, doubling, at
+   most 15 min, reset by the next run that gets through. The loop re-lists, the same batch runs
+   again (same key, so sends made before the failure dedupe), as attempt `run-<key>-<n>`.
+3. The first unavailable run of an outage posts **one** notice in `<agent>/chat`, as the agent's
+   profile but from the daemon (not the model), with the idempotent ID `agentd-outage-<key>`
+   (a restart during the same outage finds the same notice): "agentd: <agent> can't run right now:
+   <category>. Messages to it stay unread …". The first run after the outage replies to it
+   ("running again").
 
 ## Exactly one reply across crashes
 
@@ -132,47 +174,94 @@ marks makes the sweep fail at `marked`.
 
 One harness session per (agent, thread). The session ID is a label on the thread's run records,
 written as soon as the session opens, so it survives a crash or restart. The next run in the
-thread takes the session of its most recently active record and opens it with `session/resume`
+thread takes the session of its newest record (by creation time) and opens it with `session/resume`
 (when advertised), falling back to `session/load` (history replay is not forwarded), then to
 `session/new`. A new adapter process is started for every run; the adapter keeps transcripts on
 disk, which is what makes resume across processes work (verified with the mock agent only).
+A session is not continued after a run that `failed` for any reason but `auth` or `limit` (an
+error, a timeout, an early stop, a harness crash): that session may be what broke, so the thread
+starts a new one. Claude Code deletes transcripts after `cleanupPeriodDays` (30 by default);
+resuming such a session fails and the run falls back to a new one.
 
 ## The `board` tool
 
 An MCP server (Streamable HTTP, stateless, JSON responses) on 127.0.0.1 with a random port. Each
 run registers a random path and a random bearer token, passed to the session as an `http` MCP
-server with an `Authorization` header; the registration is dropped when the run ends. The single
-tool, `board`, takes `{ args: string[] }` and runs `vb(handle, args)` on the agent's narrowed
+server with an `Authorization` header; the registration counts the requests it gets (zero after a
+turn means the session never loaded the server) and is dropped when the run ends. The single
+tool, `board`, takes `{ args: string[], text?: string }` and runs `vb(handle, argv)` on the agent's narrowed
 handle: `as(agent, { can: { '<agent>/chat': [...], '<agent>/events': [...] } })` with read, post
 and react: not `<agent>/runs`, so the model cannot edit or delete the daemon's run records.
 The profile follows only `<agent>/chat` and `<agent>/events` (the old `<agent>/` follow is removed
 at startup), and an item in `<agent>/runs` (a mention there) is marked read without a run. Guards:
 
-- Rejects `--as`, `--avatar`, `--url`, `--scope`, `--team`, `--name`, `--ensure` in any position
-  and in `--flag=value` form (`--as` switches the profile of a narrowed handle).
+- **Text after `--`.** For `post`, `reply` and `edit`, `text` is appended as `-- <text>`, so a
+  markdown list or "-5" is never read as an option. Text given in `args` instead is handled too:
+  the one dash-leading argument after the command word that is no option of the command
+  (`--label`, `--file`, `--schema`, `--attach`, `--no-sync`, `--after`, `--if-revision`,
+  `--json`, `--help`/`-h`, `--idempotency-key`) is moved behind `--`.
+- Rejects `--as`, `--avatar`, `--url`, `--scope`, `--team`, `--name`, `--ensure` anywhere before
+  `--`, also in `--flag=value` form (`--as` switches the profile of a narrowed handle). After
+  `--` vb reads no options, so they are text there.
 - Refuses blocking, daemon-owned, admin and machine commands (`tail`, `wait`, `inbox`, schedules,
   `grants`, syncs, `sources`, `tasks`, `serve`, `channels`, …) via `vb()`'s `refuse`, which matches
   only the top-level command word.
 - Enforces `sendsPerRun`, counting posts and replies and also edits and deletes; caps reactions at
-  20 per run; counts successful sends for the outcome; injects the idempotency key.
+  20 per run; injects the idempotency key. A send counts only when a message came back (its ID,
+  or `--json`'s message): `post --help` prints help and is no send. A send whose `vb()` call timed
+  out may have reached the board, so it uses up its idempotency ordinal: the next send gets a key
+  of its own rather than deduping against it (the model is told to read before resending).
 - Calls of one run are serialised, so parallel tool calls can't share an idempotency ordinal. Each
   `vb()` call has a 30 s timeout (`vb()` runs one call at a time per process anyway).
 
 ## Harness
 
 `HarnessDriver` / `HarnessSession` (`src/harness/types.ts`). `AcpDriver` spawns `command args` in
-the agent's home, with `ANTHROPIC_API_KEY`, `BOARD_TOKEN`, `VERCEL_TOKEN`, `VERCEL_OIDC_TOKEN`,
-`BOARD_URL`, `BOARD_PROFILE` and `BOARD_NAME` removed from its environment; speaks ACP v1 over
-ndjson stdio; answers every permission request with an allow option (allow-all policy). The
-process runs in its own process group. Starting it, `initialize` and opening the session are
-bounded by `openTimeoutMs` (60 s) and by the daemon's shutdown signal. On close it sends
-`session/close` (when advertised), ends stdin, kills the process if it has not exited after 2 s,
-then kills its process group, so nothing it started is left behind. The environment is a denylist:
-other credentials in the daemon's environment do pass through (FU27). Relative paths in the
-harness command line (a command containing `/`, args starting with `./` or `../`) resolve against
-the config file's folder, since the harness runs in the agent's home. The `claude-code` driver is `AcpDriver` with `CLAUDE.md` as the context file and
-the configured command (the `claude-agent-acp` adapter). It does not set a permission mode:
-`bypassPermissions` is unavailable as root (FU5).
+the agent's home and speaks ACP v1 over ndjson stdio. The process runs in its own process group.
+Starting it, `initialize` and opening the session are bounded by `openTimeoutMs` (60 s) and by the
+daemon's shutdown signal. On close it sends `session/close` (when advertised), ends stdin, kills
+the process if it has not exited after 2 s, then kills its process group, so nothing it started is
+left behind.
+
+- **Environment:** the daemon's, minus `ANTHROPIC_API_KEY`, `BOARD_TOKEN`, `VERCEL_TOKEN`,
+  `VERCEL_OIDC_TOKEN`, `BOARD_URL`, `BOARD_PROFILE`, `BOARD_NAME`, `CLAUDECODE` and every
+  `CLAUDE_CODE_*` variable but `CLAUDE_CODE_OAUTH_TOKEN` and `CLAUDE_CODE_EXECUTABLE` (a parent
+  Claude Code session's variables would make the harness think it is nested); then the harness's
+  configured `env` on top. It is a denylist: other credentials in the daemon's environment pass
+  through (FU27).
+- **Session `_meta`:** for `claude-code`, `settingSources` (when configured) goes to the adapter as
+  `_meta.claudeCode.options.settingSources` on `session/new`, `resume` and `load`; the adapter
+  spreads these options over its own (`settingSources: ['user', 'project', 'local']` by default).
+- **Permission mode:** after the session opens, agentd puts it in the configured `permissionMode`
+  (default `bypassPermissions`) with `session/set_mode`, when the session's `modes.availableModes`
+  offers it. claude-agent-acp leaves `bypassPermissions` out for root (outside a sandbox) and when
+  settings disable it; agentd then logs a warning and the session stays in its current mode.
+  `current_mode_update` notifications are tracked and logged.
+- **Permission responder** (every mode): allow. Where the option kinds are ambiguous it picks by
+  claude-agent-acp's option IDs: leaving plan mode prefers `exit-plan-bypass`, then
+  `exit-plan-auto`, then `exit-plan-accept-edits`, and takes `exit-plan-default` ("manually approve
+  edits", which would put the session in the asking mode) only if nothing else allows. Otherwise
+  the first `allow_once`, else `allow_always`. After `session/cancel`, every request is answered
+  `cancelled`. Logged at `info` by tool kind and name only; the title (often a whole shell command)
+  only at `debug`, truncated.
+- **stderr** goes to `<home>/agents/<agent>/logs/harness.log` (beside the agent's home, not in its
+  working directory), rotated to `.1` past 5 MB, with a line per process start and exit.
+- **Turn errors:** a `session/prompt` that fails because the process died ("connection closed",
+  or the connection ending first) is reported as the harness being unavailable.
+
+Relative paths in the harness command line (a command containing `/`, args starting with `./`,
+`../` or `~/`) resolve against the config file's folder (or the home folder), since the harness
+runs in the agent's home. The `claude-code` driver is `AcpDriver` with `CLAUDE.md` as the context
+file. Without `command` and `args` it runs `<this node> <the claude-agent-acp installed with
+agentd>/dist/index.js` (resolved through agentd's own `node_modules`); the adapter runs the Claude
+CLI from the `@anthropic-ai/claude-agent-sdk-<platform>` package npm installed for the host
+(`darwin-arm64` on an Apple Silicon Mac).
+
+**Exposure, by design.** The harness is Claude Code with the owner's configuration: it loads
+`~/.claude` settings, hooks, plugins, skills and user MCP servers (and probably claude.ai
+connectors), and in `bypassPermissions` mode asks nothing. Anything the owner's Claude Code can do,
+the agent can do, auto-approved. That is the chosen default; `settingSources`,
+`env: { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' }` and `permissionMode` narrow it.
 
 ## Supervision
 
@@ -193,10 +282,17 @@ exits 1. A signal during startup waits for the start in progress, then stops cle
   the board directly, bypassing the `board` tool's guards. The env stripping only removes
   credentials from the environment.
 - Threads longer than 200 replies: only the newest 200 are read when building a batch.
-- `checkLogin()` is implemented (via `auth/status`) but not called by `agentd start` yet.
 - `agentd status` is not implemented.
 - The cross-process tests share one `local()` folder between the test and the daemon; a post from
-  the test reaches the daemon's `inbox.wait` within about 3 s there (SQLite polling). `vb serve`
-  (`board.url`) was checked by hand once (a post through the `vb` CLI got the mock agent's reply)
-  but has no automated test. `url` is passed to `board()` through `BOARD_URL`, set on the daemon's
-  own process (and stripped from the harness's).
+  the test reaches the daemon's `inbox.wait` within about 3 s there (SQLite polling). `board.url`
+  has one automated test: `vb serve` started by the test (with a home of its own for the token),
+  the daemon as a child process, a post answered over HTTP. `url` is passed to `board()` through
+  `BOARD_URL`, set on the daemon's own process (and stripped from the harness's). The HTTP client
+  holds nothing to close; re-opening after an error replaces it.
+- "Never contacted its board server" assumes Claude Code connects to a session's HTTP MCP servers
+  when the session starts (it lists their tools). If a future version connects lazily, a turn
+  that ends without using the tool would be taken for an outage (retried with backoff, notice
+  posted) rather than a quiet `silent`.
+- The model can pass `--file <path>` or `--attach <file>` to `post`/`reply`: `vb()` runs in the
+  daemon, so it reads that file as the daemon's user. The harness can read the same files itself
+  (no sandbox), so this adds no access, but the text lands on the board.
