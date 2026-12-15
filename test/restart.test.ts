@@ -210,7 +210,7 @@ describe('daemon as a child process', () => {
 
   // board.private, checked against vb serve's real grants (the same protocol as Vercel's; a
   // person principal, `local:user:<user>`, as `vercel login` gives `vercel:user:<id>`).
-  it('board.private: the agent\'s channels are closed to everyone else; a restart writes nothing; open channels are refused', async () => {
+  it('board.private: the agent\'s channels are closed to everyone else; a restart writes nothing; open channels are refused; a private agent is never opened', async () => {
     const dir = tempDir()
     dirs.push(dir)
     const vb = await vbServe(dir)
@@ -240,6 +240,16 @@ describe('daemon as a child process', () => {
       expect((await team.grants()).length).toBe(5) // g1-g3, and the pair from the first start
       d2.child.kill('SIGTERM')
       expect(await d2.exited).toEqual({ code: 0, signal: null })
+
+      // The same agent configured `visibility: 'team'`: agentd won't open it by itself.
+      const pathTeam = join(dir, 'agentd-team.config.ts')
+      writeFileSync(pathTeam, `export default ${JSON.stringify(testConfig(dir, { agent: { visibility: 'team' }, board: { name: 'test', url: vb.url, private: true } }), null, 2)}\n`)
+      const rt = await runToExit(pathTeam, env)
+      expect(rt.code).toBe(1)
+      const refused = rt.stderr.split('\n').filter(isJson).map((l) => JSON.parse(l) as { msg: string; error?: string; fix?: string }).find((l) => l.msg === 'startup failed')
+      expect(refused?.error).toMatch(/assistant's channels are private on the board \(grant \S+ closes assistant\/ to everyone\), but the config says visibility: 'team'; agentd won't open them/)
+      expect(refused?.fix).toMatch(/npx vb grants revoke \S+/)
+      expect((await team.grants()).length).toBe(5)
 
       // A channel someone made open before agentd's first start: refused, with the fix, exit 1.
       await team.createChannel('helper/chat')

@@ -48,12 +48,20 @@ export interface TestConfigOptions {
   /** Agent names (default: just `assistant`). */
   agents?: string[]
   board?: AgentdConfigInput['board']
+  /** `owner.actor`. Default: `board:client:owner` (what `team.as('owner')` writes as on `local()`) on a dir board, else none (the daemon's person). */
+  owner?: string | null
+  /** Per-agent settings merged into every agent's entry. */
+  agent?: Partial<AgentdConfigInput['agents'][string]>
 }
 
+/** What `team.as('owner')` writes as on a `local()` board (its principal; no profile). */
+export const LOCAL_OWNER = 'board:client:owner'
+
 export function testConfig(dir: string, opts: TestConfigOptions = {}): AgentdConfigInput {
+  const owner = opts.owner === undefined ? (opts.board && !('dir' in opts.board) ? undefined : LOCAL_OWNER) : opts.owner ?? undefined
   return {
     board: opts.board ?? { name: 'test', dir: join(dir, 'board') },
-    owner: { actor: 'owner', timezone: 'UTC' },
+    owner: { ...(owner ? { actor: owner } : {}), timezone: 'UTC' },
     harnesses: {
       'claude-code': {
         command: process.execPath,
@@ -61,7 +69,7 @@ export function testConfig(dir: string, opts: TestConfigOptions = {}): AgentdCon
       },
     },
     defaults: { harness: 'claude-code', limits: { runMinutes: opts.runMinutes ?? 1, sendsPerRun: opts.sendsPerRun ?? 5 } },
-    agents: Object.fromEntries((opts.agents ?? ['assistant']).map((a) => [a, { instructions: `You are ${a}, a helpful test agent.` }])),
+    agents: Object.fromEntries((opts.agents ?? ['assistant']).map((a) => [a, { instructions: `You are ${a}, a helpful test agent.`, ...opts.agent }])),
     home: join(dir, 'agentd-home'),
     debounceMs: opts.debounceMs ?? 0,
   }

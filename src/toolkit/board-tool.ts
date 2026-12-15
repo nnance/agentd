@@ -5,6 +5,9 @@ import { sendId } from '../ingest/batch.ts'
 import type { Logger } from '../log.ts'
 import { prepareArgv, REFUSED_COMMANDS, withIdempotencyKey } from './argv.ts'
 
+/** A board message's most characters (the board answers `text_too_long` past it). */
+export const MESSAGE_MAX_CHARS = 10_000
+
 export interface ToolResult {
   text: string
   isError: boolean
@@ -14,6 +17,8 @@ export interface BoardToolOptions {
   board: Board
   runKey: string
   sendsPerRun: number
+  /** Sends left in the agent's rolling hour (`sendsPerHour` less what it sent in the last hour), when it has a cap. */
+  hourlyLeft?: number
   log: Logger
   callTimeoutMs?: number
   /** Runs one vb call; `vb` itself unless a test stands in for it. */
@@ -66,6 +71,16 @@ export class BoardTool {
         this.o.log.warn('send limit reached', { limit: this.o.sendsPerRun })
         return { text: `error: you have sent or changed ${used} message(s) this run, the most allowed (${this.o.sendsPerRun}). Nothing was done.`, isError: true }
       }
+    }
+    if (kind === 'send' && this.o.hourlyLeft !== undefined && this.sends >= this.o.hourlyLeft) {
+      this.o.log.warn('hourly send limit reached', { sends: this.sends })
+      return { text: 'error: this agent has sent as many messages in the last hour as its owner allows (sendsPerHour). Nothing was sent; end your turn.', isError: true }
+    }
+    if (kind === 'send' || kind === 'change') {
+      const dash = argv.indexOf('--')
+      const chars = dash < 0 ? 0 : argv.slice(dash + 1).join(' ').length
+      if (chars > MESSAGE_MAX_CHARS)
+        return { text: `error: the text is ${chars} characters; a message holds at most ${MESSAGE_MAX_CHARS}. Nothing was sent: split it into several replies.`, isError: true }
     }
     if (kind === 'react' && this.reactions >= REACTIONS_PER_RUN) return { text: `error: at most ${REACTIONS_PER_RUN} reactions per run`, isError: true }
     if (kind === 'send') {

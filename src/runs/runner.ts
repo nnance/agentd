@@ -11,6 +11,9 @@ import type { Logger } from '../log.ts'
 import { errorText } from '../log.ts'
 import { BoardTool } from '../toolkit/board-tool.ts'
 import type { Toolkit } from '../toolkit/server.ts'
+import { addresses, gate, type BatchItem, type GateOptions } from '../trust/gate.ts'
+import type { LinkNotices } from '../trust/notice.ts'
+import { sentInLastHour } from './governor.ts'
 import { followUpPrompt, pointerPrompt } from './prompt.ts'
 import { isSettled, type RunRecord, type RunRecords, type RunStatus, type Settlement } from './records.ts'
 
@@ -27,6 +30,16 @@ export interface RunnerOptions {
   log: Logger
   /** After a cancel, how long the turn may take to wind down before its process is killed. */
   cancelGraceMs?: number
+  /** Who may start runs, and when (see src/trust). */
+  gate: GateOptions
+  /** Messages the agent may send per rolling hour, counted from the board. */
+  sendsPerHour: number
+  /** Tells unlinked Slack users how to link their account; absent: no notices. */
+  notices?: LinkNotices
+  /** The typing status shown while a run works (at most 50 characters). */
+  typingStatus?: string
+  /** How often the typing status is renewed (it lapses after two minutes). Default 90 s. */
+  typingEveryMs?: number
   /** Test hook, called at named points after the turn: throwing there simulates a crash. */
   checkpoint?: (name: string) => void | Promise<void>
 }
@@ -36,6 +49,10 @@ export type RunResult =
   /** The agent could not run (auth, limit, harness): the batch stays unread and runs again later. */
   | { status: 'unavailable'; key: string; category: 'auth' | 'limit' | 'harness' }
   | { status: 'nothing-new' | 'already-settled' | 'unsettled'; key?: string }
+  /** No run: nobody the agent trusts wrote, or (`mention` mode) nobody addressed it. Marked read. */
+  | { status: 'ignored'; reason: 'untrusted' | 'not-addressed' }
+  /** The agent sent `sendsPerHour` messages in the last hour: the batch stays unread until `retryAt`. */
+  | { status: 'deferred'; retryAt: number }
 
 /** Replies read per thread: the newest this many. Longer threads are a known gap. */
 const THREAD_PAGE = 200
@@ -65,6 +82,17 @@ export class Runner {
       await profile.handle.inbox.mark(item.last.id)
       return { status: 'nothing-new' }
     }
+    const decision = gate(thread, batch, this.o.gate)
+    await this.noticeUnlinked(batch.thread, decision.items, thread)
+    if (!decision.run) {
+      await profile.handle.inbox.mark(item.last.id)
+      // Who, never what: classes and reasons only.
+      this.o.log.info(decision.reason === 'untrusted' ? 'no run: no message from anyone this agent acts for' : 'no run: the agent was not addressed', {
+        thread: batch.thread,
+        authors: decision.items.map((i) => `${i.author.class}${i.trusted ? '' : ' (untrusted)'}: ${i.author.why}`),
+      })
+      return { status: 'ignored', reason: decision.reason }
+    }
     // The key is the batch's: a run repeated after a crash or an outage with the same batch gets
     // the same key, so its sends dedupe against what it already sent. If the batch grew (a message
     // arrived mid-run or while the daemon was down), the key is new, so the new message gets an
@@ -79,6 +107,13 @@ export class Runner {
       log.info('run already settled; marked read')
       return { status: 'already-settled', key }
     }
+    // The hourly cap, counted on the board: at the cap nothing is written and the batch stays unread.
+    const hour = await sentInLastHour(profile.handle, [profile.channels.chat, profile.channels.events], profile.actor, this.o.sendsPerHour)
+    if (hour.count >= this.o.sendsPerHour) {
+      const retryAt = hour.freeAt ?? Date.now() + 60_000
+      log.warn('hourly send limit reached; the batch waits', { sent: hour.count, limit: this.o.sendsPerHour, retryInMs: Math.max(0, retryAt - Date.now()) })
+      return { status: 'deferred', retryAt }
+    }
     for (const stale of past.filter((r) => r.status === 'running' && r.key !== key)) {
       // An interrupted run whose batch has since grown: this run covers its messages.
       await records.settle(stale, { status: 'interrupted', sends: 0, reason: 'superseded' })
@@ -92,9 +127,9 @@ export class Runner {
       (await records.start({ key, thread: batch.thread, items: batch.items, attempt: same.length, ...(lastSession ? { session: lastSession } : {}) }))
     const sessionId = record.session ?? lastSession
     log.info('run started', { items: batch.items.length, resume: sessionId ?? null, ...(same.length ? { attempt: same.length } : {}) })
-    await profile.handle.typing(batch.thread, 'thinking').catch(() => {}) // acknowledgement; best effort
+    const typing = this.keepTyping(batch.thread)
 
-    const tool = new BoardTool({ board: profile.toolHandle, runKey: key, sendsPerRun: this.o.limits.sendsPerRun, log })
+    const tool = new BoardTool({ board: profile.toolHandle, runKey: key, sendsPerRun: this.o.limits.sendsPerRun, hourlyLeft: this.o.sendsPerHour - hour.count, log })
     const reg = this.o.toolkit.register(tool)
     let session: HarnessSession | undefined
     const watch = new TurnWatch()
@@ -134,7 +169,7 @@ export class Runner {
       }
       if (session.sessionId !== record.session) await records.setSession(record, session.sessionId)
       log.info('session open', { session: session.sessionId, resumed: session.resumed, mode: session.mode ?? null })
-      let end = await this.supervise(session, pointerPrompt(batch), signal, deadline)
+      let end = await this.supervise(session, pointerPrompt(batch, decision), signal, deadline)
       // A turn that ended with nothing sent, but with text the model wrote to nobody, or with
       // work left in a background task (which ends with the session): one follow-up in the same
       // session, within the same time and send limits, before settling.
@@ -175,8 +210,43 @@ export class Runner {
       else log.info('run settled', fields)
       return { status: outcome.status, key, session: session.sessionId, sends: tool.sends, ...(outcome.reason ? { reason: outcome.reason } : {}) }
     } finally {
+      await typing(tool.sends === 0)
       reg.dispose()
       await session?.close()
+    }
+  }
+
+  /**
+   * The run's acknowledgement: the typing status in the thread (shown under the Slack thread too,
+   * where Board's mirror posted it), renewed until the run ends. A reply ends it; a run that sent
+   * nothing ends it with a one-second lease. Best effort: typing is ephemeral.
+   */
+  private keepTyping(thread: string): (clear: boolean) => Promise<void> {
+    const h = this.o.profile.handle
+    const status = (this.o.typingStatus ?? 'thinking…').slice(0, 50)
+    const show = () => h.typing(thread, status).catch(() => {})
+    void show()
+    const timer = setInterval(show, this.o.typingEveryMs ?? 90_000)
+    return async (clear) => {
+      clearInterval(timer)
+      if (clear) await h.typing(thread, status, { lease: 1 }).catch(() => {})
+    }
+  }
+
+  /**
+   * A short notice, at most once per author per day, to Slack users Board's mirror could not tie to
+   * a Vercel account, when the agent would not act for them: in `mention` mode only if they addressed it.
+   */
+  private async noticeUnlinked(thread: string, items: BatchItem[], t: { message: { id: string; text: string }; replies: { id: string; text: string }[] }) {
+    const notices = this.o.notices
+    if (!notices) return
+    const texts = new Map([t.message, ...t.replies].map((m) => [m.id, m.text]))
+    const told = new Set<string>()
+    for (const i of items) {
+      if (!i.author.unlinkedSlack || i.trusted || told.has(i.author.actor)) continue
+      if (this.o.gate.respondWhen === 'mention' && !addresses(texts.get(i.id) ?? '', this.o.gate.agent, this.o.gate.trust.agentActor)) continue
+      told.add(i.author.actor)
+      await notices.maybe(thread, i.author)
     }
   }
 

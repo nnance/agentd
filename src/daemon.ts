@@ -1,8 +1,8 @@
 // The daemon: one board, one toolkit server, and one supervised inbox worker per agent.
 import type { Board } from '@vercel/board'
-import { accessError, credentialSource, ensurePrivate, identify, retryDelayMs, type BoardIdentity } from './board/access.ts'
+import { accessError, credentialSource, ensurePrivate, ensureTeamVisible, identify, retryDelayMs, type BoardIdentity } from './board/access.ts'
 import { openBoard, prepareAgent, registerSchemas, type AgentProfile, type OpenBoard } from './board/gateway.ts'
-import { agentSettings, type AgentdConfig } from './config/index.ts'
+import { agentSettings, type AgentdConfig, type AgentSettings } from './config/index.ts'
 import { describeCategory } from './harness/errors.ts'
 import { createDriver } from './harness/index.ts'
 import { harnessLogFile, prepareHome } from './harness/home.ts'
@@ -12,7 +12,10 @@ import { createLogger, errorText, type Logger } from './log.ts'
 import { contextRules, systemPrompt } from './runs/prompt.ts'
 import { RunRecords } from './runs/records.ts'
 import { Runner, type RunnerOptions, type RunResult } from './runs/runner.ts'
+import { checkSync, logSync, watchSync, type SyncApi } from './slack/sync.ts'
 import { Toolkit } from './toolkit/server.ts'
+import type { TrustContext } from './trust/author.ts'
+import { LinkNotices } from './trust/notice.ts'
 
 export interface DaemonOptions {
   log?: Logger
@@ -28,6 +31,12 @@ export interface DaemonOptions {
   outageRetry?: { initialMs: number; maxMs: number }
   /** Test hook passed to each run (see `RunnerOptions.checkpoint`). */
   checkpoint?: RunnerOptions['checkpoint']
+  /** Stands in for Board's mirror principal (tests: a `local()` board can't write as Vercel's). */
+  mirrorPrincipal?: string
+  /** Stands in for Vercel's sync API (tests). Default: the board's own, on a hosted board only. */
+  syncApi?: SyncApi
+  /** How often a Slack mirror that isn't active yet is checked again. Default 60 s. */
+  syncRecheckMs?: number
 }
 
 export class Daemon {
@@ -86,14 +95,24 @@ export class Daemon {
     if (config.board.kind === 'hosted' && identity.kind !== 'person')
       log.warn('the board knows the daemon as a deployment, not a person: private channels and `vercel board` reads may not work', { as: identity.kind })
     await this.boardCall(() => registerSchemas(team))
-    if (config.board.private) {
-      const cli = config.board.kind === 'hosted' ? 'vercel board' : 'npx vb'
-      for (const name of Object.keys(config.agents)) {
+    const cli = config.board.kind === 'hosted' ? 'vercel board' : 'npx vb'
+    log.info('owner', { owner: this.owner() })
+    for (const name of Object.keys(config.agents)) {
+      const s = agentSettings(config, name)
+      if (s.visibility === 'private') {
         const p = await this.boardCall(() => ensurePrivate(team, name, identity, cli))
         if (p.state === 'made') log.info('made the agent\'s channels private', { agent: name, channels: `${name}/`, grants: p.grants })
         else log.info('the agent\'s channels are private', { agent: name, channels: `${name}/`, lock: p.lock })
         if (p.state === 'private' && p.alsoLetIn.length) log.warn('grants also let others into the agent\'s channels', { agent: name, grants: p.alsoLetIn })
+      } else if (config.board.kind !== 'dir') {
+        const v = await this.boardCall(() => ensureTeamVisible(team, name, cli))
+        if (v.state === 'unchecked') log.warn('could not read the board\'s grants to check the agent\'s channels are open to the team', { agent: name, error: v.error })
+        else log.info('the agent\'s channels are open to the team', { agent: name, channels: `${name}/` })
       }
+      log.info('who the agent acts for', { agent: name, visibility: s.visibility, respondTo: s.respondTo, respondWhen: s.respondWhen, sendsPerHour: s.sendsPerHour, ...(s.allow.length ? { allow: s.allow } : {}) })
+      if (s.respondTo === 'anyone')
+        log.warn('respondTo is anyone: people the board cannot verify (any Slack user in a mirrored channel, any deployment) can drive this agent, which runs with full permissions and no sandbox', { agent: name, permissionMode: s.permissionMode })
+      if (s.slack) this.startSync(name, s)
     }
     this.toolkit = new Toolkit(log.child({ component: 'toolkit' }))
     await this.toolkit.start()
@@ -137,7 +156,15 @@ export class Daemon {
         const team = this.board!.team
         const profile = await prepareAgent(team, name)
         log.info('agent profile ready', { actor: profile.actor, channels: Object.values(profile.channels) })
-        const home = await prepareHome(config.home, name, driver.contextFile, s.instructions, contextRules())
+        const policy = { respondTo: s.respondTo, slack: s.slack !== undefined }
+        const home = await prepareHome(config.home, name, driver.contextFile, s.instructions, contextRules(policy))
+        const trust: TrustContext = {
+          agentActor: profile.actor,
+          owner: this.owner(),
+          daemonPrincipal: this.identity!.principal,
+          boardKind: config.board.kind,
+          ...(this.opts.mirrorPrincipal ? { mirrorPrincipal: this.opts.mirrorPrincipal } : {}),
+        }
         const records = new RunRecords(profile.handle, profile.channels.runs, name)
         const runner = new Runner({
           profile,
@@ -148,7 +175,10 @@ export class Daemon {
           limits: s.limits,
           permissionMode: s.permissionMode,
           log,
-          systemPrompt: systemPrompt({ agent: name, owner: config.owner.actor ?? this.identity?.principal ?? 'the board owner', timezone: config.owner.timezone, contextFile: driver.contextFile }),
+          systemPrompt: systemPrompt({ agent: name, owner: this.owner(), timezone: config.owner.timezone, contextFile: driver.contextFile, policy }),
+          gate: { agent: name, trust, policy: { respondTo: s.respondTo, allow: s.allow }, respondWhen: s.respondWhen },
+          sendsPerHour: s.sendsPerHour,
+          ...(s.linkNotice && s.respondTo !== 'anyone' ? { notices: new LinkNotices(profile.handle, name, s.respondTo, log) } : {}),
           ...(this.opts.cancelGraceMs !== undefined ? { cancelGraceMs: this.opts.cancelGraceMs } : {}),
           ...(this.opts.checkpoint ? { checkpoint: this.opts.checkpoint } : {}),
         })
@@ -182,6 +212,34 @@ export class Daemon {
         }
       }
     }
+  }
+
+  /** The owner's actor ID: `owner.actor`, else the person whose credentials the daemon uses. */
+  owner(): string {
+    return this.config.owner.actor ?? this.identity?.principal ?? 'the board owner'
+  }
+
+  /**
+   * Sets up the Slack mirror of `<agent>/chat` in the background: never blocks startup. Only a
+   * hosted board runs Board's mirror; elsewhere the config is logged and skipped.
+   */
+  private startSync(name: string, s: AgentSettings) {
+    const cfg = s.slack!
+    const channel = `${name}/chat`
+    const api = this.opts.syncApi ?? (this.config.board.kind === 'hosted' ? this.board!.team : undefined)
+    const log = this.log.child({ agent: name })
+    if (!api) {
+      log.warn('slack is configured, but only a hosted Vercel board runs Board\'s Slack mirror: skipped', { slack: cfg.channel })
+      return
+    }
+    const signal = this.abort.signal
+    this.checks.push(
+      (async () => {
+        const first = await checkSync(api, channel, cfg, { create: true })
+        logSync(log, name, channel, cfg, first)
+        await watchSync(api, channel, cfg, first, { agent: name, log, everyMs: this.opts.syncRecheckMs ?? 60_000, signal })
+      })().catch((e: unknown) => log.warn('Slack mirror check failed', { error: errorText(e) })),
+    )
   }
 
   /** A board call at startup: an access failure becomes a `BoardAccessError` naming the fix. */
@@ -248,6 +306,10 @@ class Outage {
   }
 
   async after(r: RunResult, profile: AgentProfile, signal: AbortSignal): Promise<void> {
+    if (r.status === 'deferred') {
+      await sleep(Math.max(1000, r.retryAt - Date.now()), signal)
+      return
+    }
     if (r.status === 'unavailable') {
       const o = (this.current ??= { category: r.category, backoffMs: this.retry.initialMs, notice: undefined })
       o.category = r.category

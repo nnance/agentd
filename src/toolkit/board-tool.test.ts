@@ -163,4 +163,24 @@ describe('board tool: text and help (code review)', () => {
     expect((await t.call(['reply', root], 'second')).isError).toBe(false)
     expect((await team.thread(root)).replies.map((m) => m.text)).toEqual(['first', 'second'])
   })
+
+  it('refuses text over the board\'s 10,000 characters, telling the model to split it', async () => {
+    const t = tool()
+    const r = await t.call(['reply', root], 'x'.repeat(10_001))
+    expect(r).toMatchObject({ isError: true })
+    expect(r.text).toMatch(/10001 characters; a message holds at most 10000\. Nothing was sent: split it into several replies/)
+    expect(t.sends).toBe(0)
+    expect((await t.call(['reply', root], 'x'.repeat(10_000))).isError).toBe(false)
+    expect(await authors()).toHaveLength(1)
+  })
+
+  it('stops sending at what is left of the hour (sendsPerHour)', async () => {
+    const t = new BoardTool({ board: narrowed(), runKey: 'h'.repeat(32), sendsPerRun: 5, hourlyLeft: 1, log: silentLogger })
+    expect((await t.call(['reply', root], 'one')).isError).toBe(false)
+    const r = await t.call(['reply', root], 'two')
+    expect(r.isError).toBe(true)
+    expect(r.text).toMatch(/sendsPerHour/)
+    expect(await authors()).toHaveLength(1)
+  })
 })
+

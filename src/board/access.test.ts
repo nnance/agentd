@@ -122,7 +122,7 @@ describe('ensurePrivate', () => {
     expect(e.message).toMatch(/assistant\/chat is already on the board and open to everyone on the team/)
     expect(e.fix).toContain("vercel board grants create --user <your email> --can 'assistant/=all'")
     expect(e.fix).toContain("vercel board grants create --everyone --can 'assistant/=none'")
-    expect(e.fix).toMatch(/board\.private: false/)
+    expect(e.fix).toMatch(/visibility: .team./)
     expect(calls.some((c) => c.startsWith('create'))).toBe(false)
   })
 

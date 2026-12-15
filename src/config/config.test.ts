@@ -131,4 +131,24 @@ describe('config', () => {
     expect(errorOf({ ...valid(), agents: { a: { instructions: 'x', permissionMode: 'yolo' } } })).toContain('agents.a.permissionMode')
     expect(errorOf({ ...valid(), harnesses: { 'claude-code': { command: 'x', bogus: 1 } } })).toMatch(/harnesses.claude-code/)
   })
+
+  it('per agent: visibility defaults from board.private, respondTo from visibility, sendsPerHour 10, notices on', () => {
+    const hosted = { ...valid(), board: { name: 'agents' } }
+    expect(agentSettings(parseConfig(hosted, '/b'), 'assistant')).toMatchObject({ visibility: 'private', respondTo: 'owner', allow: [], respondWhen: 'always', sendsPerHour: 10, linkNotice: true })
+    expect(agentSettings(parseConfig(valid(), '/b'), 'assistant')).toMatchObject({ visibility: 'team', respondTo: 'team' })
+    const mixed = parseConfig({ ...hosted, agents: { a: { instructions: 'x', visibility: 'team' }, b: { instructions: 'y', respondTo: 'anyone', allow: ['vercel:user:u_1'], respondWhen: 'mention', sendsPerHour: 3 } } }, '/b')
+    expect(agentSettings(mixed, 'a')).toMatchObject({ visibility: 'team', respondTo: 'team' })
+    expect(agentSettings(mixed, 'b')).toMatchObject({ visibility: 'private', respondTo: 'anyone', allow: ['vercel:user:u_1'], respondWhen: 'mention', sendsPerHour: 3 })
+  })
+
+  it('refuses a private agent on a dir board, and Slack for a private agent without acknowledgePublic', () => {
+    expect(errorOf({ ...valid(), agents: { assistant: { instructions: 'x', visibility: 'private' } } })).toMatch(/agents\.assistant\.visibility: a `dir` board has no people/)
+    const hosted = { ...valid(), board: { name: 'agents' } }
+    expect(errorOf({ ...hosted, agents: { assistant: { instructions: 'x', slack: { channel: '#agents' } } } })).toMatch(/agents\.assistant\.slack: assistant is a private agent, but everyone in the Slack channel #agents will read/)
+    expect(() => parseConfig({ ...hosted, agents: { assistant: { instructions: 'x', slack: { channel: '#agents', acknowledgePublic: true } } } })).not.toThrow()
+    expect(() => parseConfig({ ...hosted, agents: { assistant: { instructions: 'x', visibility: 'team', slack: { channel: 'C0123ABCD' } } } })).not.toThrow()
+    expect(errorOf({ ...hosted, agents: { assistant: { instructions: 'x', visibility: 'team', slack: { channel: 'agents' } } } })).toMatch(/slack\.channel: a Slack channel as #name/)
+    expect(errorOf({ ...valid(), agents: { assistant: { instructions: 'x', sendsPerHour: 0 } } })).toMatch(/sendsPerHour/)
+    expect(errorOf({ ...valid(), agents: { assistant: { instructions: 'x', respondTo: 'everyone' } } })).toMatch(/respondTo/)
+  })
 })

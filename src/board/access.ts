@@ -135,7 +135,7 @@ export type PrivacyState =
  */
 export async function ensurePrivate(team: Board, agent: string, me: BoardIdentity, cli: string): Promise<PrivacyState> {
   const pattern = `${agent}/`
-  const turnOff = 'Or set board.private: false in the config to run with the channels open to everyone on the team.'
+  const turnOff = `Or set visibility: 'team' for ${agent} in the config (or board.private: false for every agent) to run with the channels open to everyone on the team.`
   let grants: GrantView[]
   try {
     grants = await team.grants()
@@ -147,7 +147,7 @@ export async function ensurePrivate(team: Board, agent: string, me: BoardIdentit
     )
   }
   const reaching = grants.filter((g) => Object.keys(g.can).some((at) => at === agent || at.startsWith(pattern)))
-  const lock = reaching.find((g) => g.principals.some((p) => p.kind === 'everyone') && isNone(g.can[pattern]))
+  const lock = findLock(reaching, agent)
   const myUser = userIdOf(me.principal)
   if (lock) {
     const alsoLetIn = reaching
@@ -181,6 +181,35 @@ export async function ensurePrivate(team: Board, agent: string, me: BoardIdentit
       `Closing a channel to everyone takes a team Owner, and private channels need a person's credentials (vercel login or a personal BOARD_TOKEN, not a deployment's). Ask a team Owner to run \`${cli} channels create ${agent} --private\` and add you to its grant (\`${cli} grants update <grant> --add-user <your email>\`). ${turnOff}`,
     )
   }
+}
+
+/**
+ * For an agent configured `visibility: 'team'`: refuses to start if its channels are closed (the
+ * lock `ensurePrivate` makes, or one made by hand). agentd never opens a private agent by itself:
+ * what was posted there was meant for the owner only. A board whose grants agentd can't read
+ * can't be checked: `unchecked`, and the daemon warns.
+ */
+export async function ensureTeamVisible(team: Board, agent: string, cli: string): Promise<{ state: 'open' } | { state: 'unchecked'; error: string }> {
+  let grants: GrantView[]
+  try {
+    grants = await team.grants()
+  } catch (e) {
+    if (!accessProblem(e)) throw e
+    return { state: 'unchecked', error: e instanceof Error ? e.message : String(e) }
+  }
+  const lock = findLock(grants, agent)
+  if (lock)
+    throw new BoardAccessError(
+      `${agent}'s channels are private on the board (grant ${lock.id} closes ${agent}/ to everyone), but the config says visibility: 'team'; agentd won't open them by itself (what was posted there was for you only)`,
+      `To open them to the team, revoke the lock: \`${cli} grants revoke ${lock.id}\`. Or set visibility: 'private' for ${agent}.`,
+    )
+  return { state: 'open' }
+}
+
+/** The grant that closes `<agent>/` to everyone, if any. */
+export function findLock(grants: GrantView[], agent: string): GrantView | undefined {
+  const pattern = `${agent}/`
+  return grants.find((g) => g.principals.some((p) => p.kind === 'everyone') && isNone(g.can[pattern]))
 }
 
 function isNone(can: GrantView['can'][string] | undefined): boolean {

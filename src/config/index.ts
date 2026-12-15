@@ -39,6 +39,48 @@ const limits = z.object({
   sendsPerRun: z.number().int().min(0),
 })
 
+/** Who an agent's channels are open to. See README, "Public and private agents". */
+export const VISIBILITIES = ['private', 'team'] as const
+/** Whose messages start runs and count as requests. See docs/architecture.md, "Trust". */
+export const RESPOND_TO = ['owner', 'team', 'anyone'] as const
+export const RESPOND_WHEN = ['always', 'mention'] as const
+
+const slack = z
+  .object({
+    /** The Slack channel `<agent>/chat` is mirrored with: `#name`, or its ID (`C…`). */
+    channel: z.string().regex(/^(#[a-z0-9][a-z0-9._-]{0,79}|[CG][A-Z0-9]{6,})$/, 'a Slack channel as #name (lowercase) or its ID (C…)'),
+    /** The Slack workspace (domain or ID), when the team's Vercel app for Slack is in more than one. */
+    workspace: z.string().min(1).optional(),
+    /**
+     * Required for a private agent: everyone in the Slack channel can read the mirrored chat
+     * (and anyone there can accept the mirror), whatever the board channel's grants say.
+     */
+    acknowledgePublic: z.boolean().optional(),
+  })
+  .strict()
+
+const agent = z
+  .object({
+    instructions: z.string().min(1),
+    harness: z.enum(['claude-code']).optional(),
+    permissionMode: permissionMode.optional(),
+    /** `private`: the agent's channels are closed to everyone but you. `team`: left open to the team. Default: `board.private`. */
+    visibility: z.enum(VISIBILITIES).optional(),
+    /** Whose messages start runs: `owner` (default for private), `team` (default for team), or `anyone` (opt-in; warned at startup). */
+    respondTo: z.enum(RESPOND_TO).optional(),
+    /** More actors whose messages start runs: exact actor IDs (a person's `vercel:user:…`, or a mirrored Slack user's actor). */
+    allow: z.array(z.string().min(3)).optional(),
+    /** `always` (default): every trusted message runs. `mention`: only when the agent is addressed, or in a thread it replied in. */
+    respondWhen: z.enum(RESPOND_WHEN).optional(),
+    /** Messages the agent may send per rolling hour, counted from the board (default 10). */
+    sendsPerHour: z.number().int().min(1).optional(),
+    /** Mirror `<agent>/chat` with a Slack channel (hosted boards; Board runs the mirror). */
+    slack: slack.optional(),
+    /** Tell an unlinked Slack user, at most once a day, to run /vercel login in Slack (default true). */
+    linkNotice: z.boolean().optional(),
+  })
+  .strict()
+
 const schema = z
   .object({
     board: z
@@ -52,8 +94,9 @@ const schema = z
         /** Hosted only: the Vercel team, by ID (`team_…`) or slug. Default: as the board SDK finds it (see README). */
         team: z.string().min(1).optional(),
         /**
-         * Close each agent's channels (`<agent>/…`) to everyone but you. Default: true on a hosted
-         * board, false otherwise. Needs a person's credentials (hosted, or `vb serve`), not `dir`.
+         * The default for each agent's `visibility`: true closes its channels (`<agent>/…`) to
+         * everyone but you. Default: true on a hosted board, false otherwise. Private channels
+         * need a person's credentials (hosted, or `vb serve`), not `dir`.
          */
         private: z.boolean().optional(),
       })
@@ -72,10 +115,7 @@ const schema = z
       timezone: z.string().refine(isValidTimezone, 'unknown time zone (use an IANA name such as Europe/London)') }),
     harnesses: z.object({ 'claude-code': harness.optional() }).strict().default({ 'claude-code': { env: {} } }),
     defaults: z.object({ harness: z.enum(['claude-code']).default('claude-code'), limits }),
-    agents: z.record(
-      name,
-      z.object({ instructions: z.string().min(1), harness: z.enum(['claude-code']).optional(), permissionMode: permissionMode.optional() }).strict(),
-    ),
+    agents: z.record(name, agent),
     /** Where agent homes live: `<home>/agents/<name>/home`. Default `~/.agentd`. */
     home: z.string().min(1).optional(),
     /** Quiet time before a batch runs, so a burst becomes one run. Default 3000 ms. */
@@ -87,6 +127,16 @@ const schema = z
     for (const [agent, a] of Object.entries(c.agents)) {
       const h = a.harness ?? c.defaults.harness
       if (!c.harnesses[h]) ctx.addIssue({ code: 'custom', path: ['agents', agent, 'harness'], message: `harness ${h} is not configured under \`harnesses\`` })
+      const isDir = c.board.dir !== undefined
+      if (a.visibility === 'private' && isDir)
+        ctx.addIssue({ code: 'custom', path: ['agents', agent, 'visibility'], message: 'a `dir` board has no people to keep out, and cannot make private channels: leave `visibility` out' })
+      const visibility = a.visibility ?? ((c.board.private ?? (!isDir && c.board.url === undefined)) ? 'private' : 'team')
+      if (a.slack && visibility === 'private' && a.slack.acknowledgePublic !== true)
+        ctx.addIssue({
+          code: 'custom',
+          path: ['agents', agent, 'slack'],
+          message: `${agent} is a private agent, but everyone in the Slack channel ${a.slack.channel} will read its mirrored chat (and can write to it). Set slack.acknowledgePublic: true to mirror it anyway, or visibility: 'team'.`,
+        })
     }
   })
 
@@ -184,13 +234,50 @@ export async function loadConfig(path: string): Promise<AgentdConfig> {
 }
 
 /** Settings an agent runs with: its own, else the defaults. */
-export function agentSettings(config: AgentdConfig, agent: string) {
+export function agentSettings(config: AgentdConfig, agent: string): AgentSettings {
   const a = config.agents[agent]
   if (!a) throw new ConfigError(`no agent ${agent}`)
   const harnessId = a.harness ?? config.defaults.harness
   const harness = config.harnesses[harnessId]!
   const permissionMode: PermissionMode = a.permissionMode ?? harness.permissionMode ?? 'bypassPermissions'
-  return { name: agent, instructions: a.instructions, harnessId, harness, permissionMode, limits: config.defaults.limits }
+  const visibility: Visibility = a.visibility ?? (config.board.private ? 'private' : 'team')
+  return {
+    name: agent,
+    instructions: a.instructions,
+    harnessId,
+    harness,
+    permissionMode,
+    limits: config.defaults.limits,
+    visibility,
+    respondTo: a.respondTo ?? (visibility === 'team' ? 'team' : 'owner'),
+    allow: a.allow ?? [],
+    respondWhen: a.respondWhen ?? 'always',
+    sendsPerHour: a.sendsPerHour ?? DEFAULT_SENDS_PER_HOUR,
+    slack: a.slack,
+    linkNotice: a.linkNotice ?? true,
+  } satisfies AgentSettings
+}
+
+export const DEFAULT_SENDS_PER_HOUR = 10
+export type Visibility = (typeof VISIBILITIES)[number]
+export type RespondTo = (typeof RESPOND_TO)[number]
+export type RespondWhen = (typeof RESPOND_WHEN)[number]
+export type SlackConfig = z.output<typeof slack>
+
+export interface AgentSettings {
+  name: string
+  instructions: string
+  harnessId: HarnessId
+  harness: HarnessConfig
+  permissionMode: PermissionMode
+  limits: Limits
+  visibility: Visibility
+  respondTo: RespondTo
+  allow: string[]
+  respondWhen: RespondWhen
+  sendsPerHour: number
+  slack: SlackConfig | undefined
+  linkNotice: boolean
 }
 
 function isValidTimezone(tz: string): boolean {

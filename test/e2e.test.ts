@@ -124,7 +124,7 @@ describe('daemon end to end (mock agent)', () => {
     await waitFor(async () => (await unreadCount(team, 'assistant')) === 0, 'items read')
     const prompts = mockLog(dir).filter((e) => e.event === 'prompt')
     expect(prompts).toHaveLength(1)
-    expect(prompts[0]!.text).toMatch(/New messages: #\d+, #\d+, #\d+/)
+    expect(prompts[0]!.text!.match(/^- #\d+: your owner, trusted/gm)).toHaveLength(3)
   })
 
   it('a message that arrives mid-run is not swallowed by the reply: it gets its own run', async () => {

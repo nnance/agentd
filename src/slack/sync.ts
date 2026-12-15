@@ -1,0 +1,137 @@
+// Board's own Slack mirror for an agent's chat: find it, make it if it's missing, and say what the
+// owner still has to do (accept it in Slack). @vercel/board 0.81 (`dist/client-BM5Hjw1K.d.mts`
+// 320–335): `syncs({ channel })` lists the board's Board-run syncs, `createSync({ channel, source:
+// 'slack', slack: { app: 'slack/vercel', channel: '#name', workspace? } })` asks for one, which
+// stays `pending` until someone in the Slack channel accepts it. Only Vercel's board runs them
+// (others answer `no_managed_sync`). `ManagedSyncView` (routes 2292): `{ id, channel, source,
+// slack?: { app, workspace, channel (an ID), name? }, state: 'pending' | 'active' | 'paused', reason? }`.
+import type { ManagedSyncView } from '@vercel/board'
+import { boardErrorInfo } from '../board/access.ts'
+import type { SlackConfig } from '../config/index.ts'
+import { errorText, type Logger } from '../log.ts'
+
+/** The calls this module makes, so tests can stand in for Vercel's board. */
+export interface SyncApi {
+  syncs(query: { channel: string }): Promise<ManagedSyncView[]>
+  createSync(input: { channel: string; source: 'slack'; slack: { app: string; channel: string; workspace?: string } }): Promise<ManagedSyncView>
+}
+
+/** The Vercel app for Slack, as Board names it (docs: `slack/vercel`). */
+export const SLACK_APP = 'slack/vercel'
+
+export type SyncState =
+  | { state: 'active'; id: string }
+  | { state: 'pending'; id: string; accept: string }
+  | { state: 'paused'; id: string; reason: string | undefined }
+  /** No sync, and agentd could not make one: the owner runs `command`. */
+  | { state: 'missing'; command: string; error: string }
+  /** The board channel is mirrored with another Slack channel: the owner decides. */
+  | { state: 'elsewhere'; id: string; slackChannel: string; command: string }
+  /** No sync, and agentd did not try to make one (`doctor`). */
+  | { state: 'none'; command: string }
+
+/** The `vercel board` command that makes the sync, for the owner to run. */
+export function syncCommand(boardChannel: string, cfg: SlackConfig): string {
+  return `vercel board sync ${boardChannel} ${SLACK_APP}:${cfg.channel}${cfg.workspace ? ` --workspace ${cfg.workspace}` : ''}`
+}
+
+/** The Slack command that accepts a pending sync (anyone in the Slack channel can run it). */
+export function acceptCommand(id: string): string {
+  return `/vercel board sync accept ${id}`
+}
+
+/**
+ * Whether a sync is to the configured Slack channel: by ID, or by name. A view without a name
+ * (`slack.name` is optional in 0.81) can't be told apart by a `#name` config: it is taken for the
+ * configured channel, since a board channel normally has one Slack mirror (TRACKER FU).
+ */
+export function sameSlackChannel(s: ManagedSyncView, cfg: SlackConfig): boolean {
+  if (s.source !== 'slack' || !s.slack) return false
+  if (cfg.channel.startsWith('#')) return s.slack.name === undefined || s.slack.name.replace(/^#/, '') === cfg.channel.slice(1)
+  return s.slack.channel === cfg.channel
+}
+
+function stateOf(s: ManagedSyncView): SyncState {
+  if (s.state === 'active') return { state: 'active', id: s.id }
+  if (s.state === 'paused') return { state: 'paused', id: s.id, reason: s.reason }
+  return { state: 'pending', id: s.id, accept: acceptCommand(s.id) }
+}
+
+/**
+ * Where `<boardChannel>` stands with the configured Slack channel. With `create`, a missing sync
+ * is asked for (it comes back pending); a failure to ask is not thrown: the state says what to run.
+ */
+export async function checkSync(api: SyncApi, boardChannel: string, cfg: SlackConfig, opts: { create: boolean }): Promise<SyncState> {
+  const command = syncCommand(boardChannel, cfg)
+  let existing: ManagedSyncView[]
+  try {
+    existing = (await api.syncs({ channel: boardChannel })).filter((s) => s.channel === boardChannel && s.source === 'slack')
+  } catch (e) {
+    return { state: 'missing', command, error: describe(e) }
+  }
+  const mine = existing.find((s) => sameSlackChannel(s, cfg))
+  if (mine) return stateOf(mine)
+  const other = existing[0]
+  if (other) return { state: 'elsewhere', id: other.id, slackChannel: other.slack?.name ?? other.slack?.channel ?? '?', command }
+  if (!opts.create) return { state: 'none', command }
+  try {
+    const made = await api.createSync({ channel: boardChannel, source: 'slack', slack: { app: SLACK_APP, channel: cfg.channel, ...(cfg.workspace ? { workspace: cfg.workspace } : {}) } })
+    return stateOf(made)
+  } catch (e) {
+    return { state: 'missing', command, error: describe(e) }
+  }
+}
+
+function describe(e: unknown): string {
+  const { code } = boardErrorInfo(e)
+  return `${errorText(e, 300)}${code ? ` (${code})` : ''}`
+}
+
+/** Logs a sync state the way the owner needs it: what to run, where. */
+export function logSync(log: Logger, agent: string, boardChannel: string, cfg: SlackConfig, s: SyncState): void {
+  const base = { agent, channel: boardChannel, slack: cfg.channel }
+  switch (s.state) {
+    case 'active':
+      log.info('Slack mirror active', { ...base, sync: s.id })
+      break
+    case 'pending':
+      log.warn('Slack mirror waiting to be accepted: run this in the Slack channel', { ...base, sync: s.id, run: s.accept })
+      break
+    case 'paused':
+      log.warn('Slack mirror paused', { ...base, sync: s.id, reason: s.reason ?? null, fix: `see \`vercel board syncs\`; stop it with /vercel board sync stop ${s.id} and start agentd again to make a new one` })
+      break
+    case 'elsewhere':
+      log.warn('the agent\'s chat is mirrored with another Slack channel; agentd made no new mirror', { ...base, sync: s.id, mirroredWith: s.slackChannel, fix: `remove it (\`vercel board sync remove ${s.id}\`) or set slack.channel to ${s.slackChannel}` })
+      break
+    case 'missing':
+      log.error('could not set up the Slack mirror: make it yourself', { ...base, error: s.error, run: s.command, then: 'accept it in Slack with the command agentd logs next start' })
+      break
+    case 'none':
+      log.warn('no Slack mirror', { ...base, run: s.command })
+  }
+}
+
+/**
+ * Checks again every `everyMs` until the sync is active (or stopped), logging each change, so a
+ * pending sync accepted in Slack shows up in the log without a restart. Never blocks startup.
+ */
+export async function watchSync(api: SyncApi, boardChannel: string, cfg: SlackConfig, first: SyncState, o: { agent: string; log: Logger; everyMs: number; signal: AbortSignal }): Promise<SyncState> {
+  let last = first
+  while (!o.signal.aborted && last.state !== 'active') {
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(done, o.everyMs)
+      function done() {
+        clearTimeout(t)
+        o.signal.removeEventListener('abort', done)
+        resolve()
+      }
+      o.signal.addEventListener('abort', done, { once: true })
+    })
+    if (o.signal.aborted) break
+    // Make it again only if it went missing; never a second one beside an existing one.
+    const next = await checkSync(api, boardChannel, cfg, { create: last.state === 'missing' })
+    if (next.state !== last.state || ('id' in next && 'id' in last && next.id !== last.id)) logSync(o.log, o.agent, boardChannel, cfg, next)
+    last = next
+  }
+  return last
+}
