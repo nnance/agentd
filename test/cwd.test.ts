@@ -1,6 +1,6 @@
 // Agents that run in a project checkout (`cwd`): the session's folder, nothing written there,
 // instructions through the system prompt (or the first prompt), and a cwd change between runs.
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { board, type Board } from '@vercel/board'
@@ -59,7 +59,7 @@ describe('agent cwd', () => {
     await waitFor(async () => (await repliesBy(team, root.id, AGENT)).length === 1, 'reply')
     const created = mockLog(dir).find((e) => e.event === 'new')!
     expect(created.cwd).toBe(project)
-    expect(created.processCwd).toBe(project)
+    expect(created.processCwd).toBe(realpathSync(project)) // macOS: /var is /private/var
     expect(created.systemPrompt).toContain('You are assistant, a helpful test agent.')
     expect(created.systemPrompt).toContain('## How agentd runs you')
     expect(created.systemPrompt).toContain(`Your working directory is a project checkout, ${project}`)
