@@ -116,6 +116,13 @@ export function credentialSource(env: NodeJS.ProcessEnv = process.env): string {
   return 'vercel login'
 }
 
+/** Prints a board CLI command for the owner: `vercel board … --name <board>` on hosted, `npx vb …` on `vb serve`. */
+export type Cli = (args: string) => string
+
+export function boardCli(board: BoardConfig): Cli {
+  return board.kind === 'hosted' ? (args) => `vercel board ${args} --name ${board.name}` : (args) => `npx vb ${args}`
+}
+
 /** What `ensurePrivate` found or did. */
 export type PrivacyState =
   | { state: 'made'; grants: string[] }
@@ -133,7 +140,7 @@ export type PrivacyState =
  * under `<agent>/` that is already there without the lock is refused, not closed: what was
  * posted there was readable by the team, and closing it is the owner's call (the error says how).
  */
-export async function ensurePrivate(team: Board, agent: string, me: BoardIdentity, cli: string): Promise<PrivacyState> {
+export async function ensurePrivate(team: Board, agent: string, me: BoardIdentity, cli: Cli): Promise<PrivacyState> {
   const pattern = `${agent}/`
   const turnOff = `Or set visibility: 'team' for ${agent} in the config (or board.private: false for every agent) to run with the channels open to everyone on the team.`
   let grants: GrantView[]
@@ -143,7 +150,7 @@ export async function ensurePrivate(team: Board, agent: string, me: BoardIdentit
     if (!accessProblem(e)) throw e
     throw new BoardAccessError(
       `agentd can't read the board's grants to keep ${pattern} private: ${e instanceof Error ? e.message : String(e)}`,
-      `Listing grants takes manage at * (a team Owner, or a Member under the starting grants), and closing a channel to everyone takes a team Owner. Ask a team Owner to run \`${cli} channels create ${agent} --private\` and then \`${cli} grants update <the grant it made> --add-user <your email>\` before agentd's first start. ${turnOff}`,
+      `Listing grants takes manage at * (a team Owner, or a Member under the starting grants), and closing a channel to everyone takes a team Owner. Ask a team Owner to run \`${cli(`channels create ${agent} --private`)}\` and then \`${cli(`grants update <the grant it made> --add-user <your email>`)}\` before agentd's first start. ${turnOff}`,
     )
   }
   const reaching = grants.filter((g) => Object.keys(g.can).some((at) => at === agent || at.startsWith(pattern)))
@@ -159,11 +166,11 @@ export async function ensurePrivate(team: Board, agent: string, me: BoardIdentit
       }))
     return { state: 'private', lock: lock.id, alsoLetIn }
   }
-  const closeCmds = `\`${cli} grants create --user <your email> --can '${pattern}=all'\`, then \`${cli} grants create --everyone --can '${pattern}=none'\` (in that order: closing first locks you out too; closing to everyone takes a team Owner)`
+  const closeCmds = `\`${cli(`grants create --user <your email> --can '${pattern}=all'`)}\`, then \`${cli(`grants create --everyone --can '${pattern}=none'`)}\` (in that order: closing first locks you out too; closing to everyone takes a team Owner)`
   if (reaching.length > 0)
     throw new BoardAccessError(
       `grants ${reaching.map((g) => g.id).join(', ')} already reach ${pattern}, but none closes it to everyone, so agentd can't make ${agent}'s channels private`,
-      `See them with \`${cli} grants\`. If one is left from an earlier try, revoke it (\`${cli} grants revoke <id>\`) and start again; or close ${pattern} yourself: ${closeCmds}. ${turnOff}`,
+      `See them with \`${cli(`grants`)}\`. If one is left from an earlier try, revoke it (\`${cli(`grants revoke <id>`)}\`) and start again; or close ${pattern} yourself: ${closeCmds}. ${turnOff}`,
     )
   const existing = await firstChannel(team, agent)
   if (existing)
@@ -178,7 +185,7 @@ export async function ensurePrivate(team: Board, agent: string, me: BoardIdentit
     if (!accessProblem(e) && boardErrorInfo(e).code !== 'no_own_principal') throw e
     throw new BoardAccessError(
       `agentd couldn't make ${agent} private: ${e instanceof Error ? e.message : String(e)}`,
-      `Closing a channel to everyone takes a team Owner, and private channels need a person's credentials (vercel login or a personal BOARD_TOKEN, not a deployment's). Ask a team Owner to run \`${cli} channels create ${agent} --private\` and add you to its grant (\`${cli} grants update <grant> --add-user <your email>\`). ${turnOff}`,
+      `Closing a channel to everyone takes a team Owner, and private channels need a person's credentials (vercel login or a personal BOARD_TOKEN, not a deployment's). Ask a team Owner to run \`${cli(`channels create ${agent} --private`)}\` and add you to its grant (\`${cli(`grants update <grant> --add-user <your email>`)}\`). ${turnOff}`,
     )
   }
 }
@@ -189,7 +196,7 @@ export async function ensurePrivate(team: Board, agent: string, me: BoardIdentit
  * what was posted there was meant for the owner only. A board whose grants agentd can't read
  * can't be checked: `unchecked`, and the daemon warns.
  */
-export async function ensureTeamVisible(team: Board, agent: string, cli: string): Promise<{ state: 'open' } | { state: 'unchecked'; error: string }> {
+export async function ensureTeamVisible(team: Board, agent: string, cli: Cli): Promise<{ state: 'open' } | { state: 'unchecked'; error: string }> {
   let grants: GrantView[]
   try {
     grants = await team.grants()
@@ -201,7 +208,7 @@ export async function ensureTeamVisible(team: Board, agent: string, cli: string)
   if (lock)
     throw new BoardAccessError(
       `${agent}'s channels are private on the board (grant ${lock.id} closes ${agent}/ to everyone), but the config says visibility: 'team'; agentd won't open them by itself (what was posted there was for you only)`,
-      `To open them to the team, revoke the lock: \`${cli} grants revoke ${lock.id}\`. Or set visibility: 'private' for ${agent}.`,
+      `To open them to the team, revoke the lock: \`${cli(`grants revoke ${lock.id}`)}\`. Or set visibility: 'private' for ${agent}.`,
     )
   return { state: 'open' }
 }

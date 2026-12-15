@@ -1,7 +1,7 @@
 // `agentd doctor`: what the owner runs when an agent (or Slack) doesn't answer. Reads only: it
 // writes nothing to the board and sends no prompt to the harness (a login check only).
 import type { GrantView } from '@vercel/board'
-import { BoardAccessError, accessError, checkOwner, findLock, identify, type BoardIdentity } from './board/access.ts'
+import { BoardAccessError, accessError, boardCli, checkOwner, findLock, identify, type BoardIdentity } from './board/access.ts'
 import { channelsOf, openBoard, type OpenBoard } from './board/gateway.ts'
 import { agentSettings, type AgentdConfig } from './config/index.ts'
 import { createDriver } from './harness/index.ts'
@@ -28,7 +28,7 @@ export async function doctor(config: AgentdConfig, o: DoctorOptions = {}): Promi
   }
   const opened = o.board ?? openBoard(config.board)
   const team = opened.team
-  const cli = config.board.kind === 'hosted' ? 'vercel board' : 'npx vb'
+  const cli = boardCli(config.board)
   try {
     out(`board: ${config.board.name} (${config.board.kind}${config.board.url ? ` ${config.board.url}` : ''}${config.board.team ? `, team ${config.board.team}` : ''})`)
     let me: BoardIdentity
@@ -67,6 +67,7 @@ export async function doctor(config: AgentdConfig, o: DoctorOptions = {}): Promi
       const ch = channelsOf(name)
       out('')
       out(`agent ${name}`)
+      out(`  cwd: ${s.cwd ?? `${config.home}/agents/${name}/home (agentd's home for it)`}`)
       // Channels and who can get in.
       const exists = await channelExists(team, ch.chat)
       out(`  visibility: ${s.visibility}${exists ? '' : ' (channels not made yet: agentd makes them at its first start)'}`)
@@ -74,9 +75,9 @@ export async function doctor(config: AgentdConfig, o: DoctorOptions = {}): Promi
         const reaching = grants.filter((g) => Object.keys(g.can).some((at) => at === name || at.startsWith(`${name}/`)))
         const lock = findLock(grants, name)
         out(`  grants reaching ${name}/: ${reaching.length ? reaching.map((g) => `${g.id} (${g.principals.map((p) => p.kind).join('+')}: ${JSON.stringify(g.can[`${name}/`] ?? g.can[name] ?? '')})`).join(', ') : 'none'}`)
-        if (s.visibility === 'private' && !lock && exists) problem(name, `configured private, but ${name}/ is open to everyone on the team; agentd won't start it. Close it: \`${cli} grants create --user <your email> --can '${name}/=all'\` then \`${cli} grants create --everyone --can '${name}/=none'\`, or set visibility: 'team'`)
-        if (s.visibility === 'private' && !lock && !exists && reaching.length) problem(name, `grants ${reaching.map((g) => g.id).join(', ')} reach ${name}/ but none closes it; agentd won't make it private. See \`${cli} grants\``)
-        if (s.visibility === 'team' && lock) problem(name, `configured team, but grant ${lock.id} closes ${name}/ to everyone; agentd won't open it. Revoke it (\`${cli} grants revoke ${lock.id}\`) or set visibility: 'private'`)
+        if (s.visibility === 'private' && !lock && exists) problem(name, `configured private, but ${name}/ is open to everyone on the team; agentd won't start it. Close it: \`${cli(`grants create --user <your email> --can '${name}/=all'`)}\` then \`${cli(`grants create --everyone --can '${name}/=none'`)}\`, or set visibility: 'team'`)
+        if (s.visibility === 'private' && !lock && !exists && reaching.length) problem(name, `grants ${reaching.map((g) => g.id).join(', ')} reach ${name}/ but none closes it; agentd won't make it private. See \`${cli(`grants`)}\``)
+        if (s.visibility === 'team' && lock) problem(name, `configured team, but grant ${lock.id} closes ${name}/ to everyone; agentd won't open it. Revoke it (\`${cli(`grants revoke ${lock.id}`)}\`) or set visibility: 'private'`)
       } else if (grantsError) out(`  grants: can't read them (${grantsError})`)
       // Who it acts for.
       out(`  respondTo: ${s.respondTo}${s.allow.length ? `, plus ${s.allow.join(', ')}` : ''}; respondWhen: ${s.respondWhen}`)
@@ -95,12 +96,13 @@ export async function doctor(config: AgentdConfig, o: DoctorOptions = {}): Promi
         const api = o.syncApi ?? (config.board.kind === 'hosted' ? team : undefined)
         if (!api) problem(name, `slack is configured (${s.slack.channel}), but only a hosted Vercel board runs Board's Slack mirror`)
         else {
-          const st = await checkSync(api, ch.chat, s.slack, { create: false })
+          const st = await checkSync(api, ch.chat, s.slack, { create: false, board: config.board.name })
           const label = `  slack ${s.slack.channel}: `
           if (st.state === 'active') out(`${label}mirror ${st.id} active`)
           else if (st.state === 'pending') problem(name, `the Slack mirror ${st.id} is waiting to be accepted: run \`${st.accept}\` in ${s.slack.channel}`)
           else if (st.state === 'paused') problem(name, `the Slack mirror ${st.id} is paused${st.reason ? ` (${st.reason})` : ''}`)
           else if (st.state === 'elsewhere') problem(name, `${ch.chat} is mirrored with ${st.slackChannel} (${st.id}), not ${s.slack.channel}`)
+          else if (st.state === 'taken') problem(name, `the Slack channel already mirrors another board channel${st.boardChannel ? ` (${st.boardChannel}, ${st.id})` : ''}. ${st.fix}`)
           else if (st.state === 'none') problem(name, `no Slack mirror yet: start agentd (it asks for one), or run \`${st.command}\``)
           else problem(name, `can't list the Slack mirrors (${st.error}); make one with \`${st.command}\``)
         }

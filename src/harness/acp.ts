@@ -136,7 +136,11 @@ export class AcpDriver implements HarnessDriver {
           }
           turn.mode = modes?.currentModeId ?? turn.mode
           if (req.permissionMode) await this.setMode(s, sessionId, req.permissionMode, modes, turn)
-          return this.session(s, init, sessionId, resumed, turn)
+          // A harness that can't append to its system prompt gets it as the start of a new
+          // session's first prompt instead (a resumed one already had it).
+          const preamble = !systemPrompt && !resumed && req.systemPrompt ? req.systemPrompt : undefined
+          if (preamble) log.info('the harness takes no appended system prompt: sending it with the first prompt', { session: sessionId })
+          return this.session(s, init, sessionId, resumed, turn, preamble)
         })(),
         req.signal,
       )
@@ -205,17 +209,20 @@ export class AcpDriver implements HarnessDriver {
     return init
   }
 
-  private session(s: Spawned, init: acp.InitializeResponse, sessionId: string, resumed: boolean, turn: { cancelled: boolean; mode: string | undefined }): HarnessSession {
+  private session(s: Spawned, init: acp.InitializeResponse, sessionId: string, resumed: boolean, turn: { cancelled: boolean; mode: string | undefined }, preamble?: string): HarnessSession {
     const closeSession = Boolean(init.agentCapabilities?.sessionCapabilities?.close)
     let closed = false
+    let first = preamble
     return {
       sessionId,
       resumed,
       get mode() {
         return turn.mode
       },
-      prompt: async (text) => {
+      prompt: async (input) => {
         turn.cancelled = false
+        const text = first ? `${first}\n\n---\n\n${input}` : input
+        first = undefined
         // If the process dies mid-turn, the request never answers: end it with the connection.
         const ended = () => new HarnessUnavailableError('harness process ended during the turn')
         try {

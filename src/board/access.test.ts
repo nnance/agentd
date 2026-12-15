@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { BoardError, HttpError, type Board, type GrantView } from '@vercel/board'
 import { parseConfig } from '../config/index.ts'
-import { accessError, accessProblem, BoardAccessError, checkOwner, credentialSource, ensurePrivate, isCursorGone, retryDelayMs, type BoardIdentity } from './access.ts'
+import { accessError, accessProblem, BoardAccessError, boardCli, checkOwner, credentialSource, ensurePrivate, isCursorGone, retryDelayMs, type BoardIdentity } from './access.ts'
 
 const base = {
   owner: { actor: 'o', timezone: 'UTC' },
@@ -10,6 +10,7 @@ const base = {
   harnesses: { 'claude-code': { command: 'x' } },
 }
 const hosted = parseConfig({ ...base, board: { name: 'agents' } }).board
+const HOSTED_CLI = boardCli(hosted)
 const hostedWithTeam = parseConfig({ ...base, board: { name: 'agents', team: 'acme' } }).board
 
 describe('board errors', () => {
@@ -101,7 +102,7 @@ const refusal = (p: Promise<unknown>): Promise<BoardAccessError> =>
 describe('ensurePrivate', () => {
   it('first start: makes `<agent>` private (the SDK\'s grant pair), nothing else', async () => {
     const { team, calls } = fakeTeam({})
-    expect(await ensurePrivate(team, 'assistant', me, 'vercel board')).toEqual({ state: 'made', grants: ['g4', 'g5'] })
+    expect(await ensurePrivate(team, 'assistant', me, HOSTED_CLI)).toEqual({ state: 'made', grants: ['g4', 'g5'] })
     expect(calls).toEqual(['grants', 'channels assistant', 'channels assistant/', 'create assistant {"private":true}'])
   })
 
@@ -109,18 +110,18 @@ describe('ensurePrivate', () => {
     const mine = g('g4', [{ kind: 'user', userId: 'u1', email: null }], { 'assistant/': 'all' })
     const lock = g('g5', [{ kind: 'everyone' }], { 'assistant/': [] })
     const { team, calls } = fakeTeam({ grants: [...START, mine, lock], channels: ['assistant', 'assistant/chat'] })
-    expect(await ensurePrivate(team, 'assistant', me, 'vercel board')).toEqual({ state: 'private', lock: 'g5', alsoLetIn: [] })
+    expect(await ensurePrivate(team, 'assistant', me, HOSTED_CLI)).toEqual({ state: 'private', lock: 'g5', alsoLetIn: [] })
     expect(calls).toEqual(['grants'])
     const shared = g('g4', [{ kind: 'user', userId: 'u1', email: null }, { kind: 'user', userId: 'u2', email: 'b@x' }], { 'assistant/': 'all' })
-    const r = await ensurePrivate(fakeTeam({ grants: [...START, shared, lock] }).team, 'assistant', me, 'vercel board')
+    const r = await ensurePrivate(fakeTeam({ grants: [...START, shared, lock] }).team, 'assistant', me, HOSTED_CLI)
     expect(r).toEqual({ state: 'private', lock: 'g5', alsoLetIn: [{ grant: 'g4', at: ['assistant/'], principals: ['user'] }] })
   })
 
   it('refuses channels that already exist open to the team, naming the commands to close them', async () => {
     const { team, calls } = fakeTeam({ channels: ['assistant/chat'] })
-    const e = await refusal(ensurePrivate(team, 'assistant', me, 'vercel board'))
+    const e = await refusal(ensurePrivate(team, 'assistant', me, HOSTED_CLI))
     expect(e.message).toMatch(/assistant\/chat is already on the board and open to everyone on the team/)
-    expect(e.fix).toContain("vercel board grants create --user <your email> --can 'assistant/=all'")
+    expect(e.fix).toContain("vercel board grants create --user <your email> --can 'assistant/=all' --name agents")
     expect(e.fix).toContain("vercel board grants create --everyone --can 'assistant/=none'")
     expect(e.fix).toMatch(/visibility: .team./)
     expect(calls.some((c) => c.startsWith('create'))).toBe(false)
@@ -128,16 +129,16 @@ describe('ensurePrivate', () => {
 
   it('refuses a grant that reaches the path without a lock (a half-made private channel)', async () => {
     const half = g('g4', [{ kind: 'user', userId: 'u1', email: null }], { 'assistant/': 'all' })
-    const e = await refusal(ensurePrivate(fakeTeam({ grants: [...START, half] }).team, 'assistant', me, 'npx vb'))
+    const e = await refusal(ensurePrivate(fakeTeam({ grants: [...START, half] }).team, 'assistant', me, boardCli(parseConfig({ ...base, board: { name: 'b', url: 'http://127.0.0.1:1/api/board' } }).board)))
     expect(e.message).toMatch(/grants g4 already reach assistant\/, but none closes it/)
     expect(e.fix).toContain('npx vb grants revoke <id>')
   })
 
   it('cannot list grants, or cannot close to everyone (not a team Owner): a clear error, not a crash loop', async () => {
-    const e = await refusal(ensurePrivate(fakeTeam({ grants: new BoardError('forbidden', 'Listing grants takes manage at *.', 403) }).team, 'assistant', me, 'vercel board'))
+    const e = await refusal(ensurePrivate(fakeTeam({ grants: new BoardError('forbidden', 'Listing grants takes manage at *.', 403) }).team, 'assistant', me, HOSTED_CLI))
     expect(e.name).toBe('BoardAccessError')
-    expect(e.fix).toContain('vercel board channels create assistant --private')
-    const c = await refusal(ensurePrivate(fakeTeam({ create: new BoardError('forbidden', 'Only team owners can close a channel to everyone.', 403) }).team, 'assistant', me, 'vercel board'))
+    expect(e.fix).toContain('vercel board channels create assistant --private --name agents')
+    const c = await refusal(ensurePrivate(fakeTeam({ create: new BoardError('forbidden', 'Only team owners can close a channel to everyone.', 403) }).team, 'assistant', me, HOSTED_CLI))
     expect(c.name).toBe('BoardAccessError')
     expect(c.message).toMatch(/couldn't make assistant private: Only team owners/)
   })

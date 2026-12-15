@@ -222,7 +222,7 @@ function fakeSyncApi(state: ManagedSyncView['state'] = 'pending') {
   const syncs: ManagedSyncView[] = []
   const created: unknown[] = []
   const api: SyncApi = {
-    syncs: async (q) => syncs.filter((s) => s.channel === q.channel),
+    syncs: async (q) => syncs.filter((s) => !q?.channel || s.channel === q.channel),
     createSync: async (input) => {
       created.push(input)
       const v = { id: 'syn_test1', channel: input.channel, source: 'slack', slack: { app: input.slack.app, workspace: 'T1', channel: 'C1', name: input.slack.channel.slice(1) }, state, by: 'vercel:user:u_owner', createdAt: new Date().toISOString() } as ManagedSyncView
@@ -274,6 +274,17 @@ describe('agentd doctor', () => {
     lines.length = 0
     expect(await doctor(config, { board: { team, close: async () => {} }, syncApi: f.api, out: (l) => lines.push(l) })).toBe(0)
     expect(lines.join('\n')).toContain('slack #agents: mirror syn_test1 active')
+  })
+
+  it('a Slack channel already mirroring another board channel: the problem names it and the remove command', async () => {
+    const { dir, team } = sharedBoard()
+    const f = fakeSyncApi()
+    f.syncs.push({ id: 'syn_old', channel: 'old/chat', source: 'slack', slack: { app: 'slack/vercel', workspace: 'T1', channel: 'C1', name: 'agents' }, state: 'active', by: 'vercel:user:u_owner', createdAt: new Date().toISOString() } as ManagedSyncView)
+    const lines: string[] = []
+    expect(await doctor(parseConfig(testConfig(dir, { agent: { slack: { channel: '#agents' } } })), { board: { team, close: async () => {} }, syncApi: f.api, out: (l) => lines.push(l) })).toBe(1)
+    expect(lines.join('\n')).toContain('PROBLEM: the Slack channel already mirrors another board channel (old/chat, syn_old). #agents already mirrors old/chat (syn_old)')
+    expect(lines.join('\n')).toContain('`vercel board sync remove syn_old --name test`')
+    expect(f.created).toEqual([])
   })
 
   it('a harness that is not logged in is a problem', async () => {

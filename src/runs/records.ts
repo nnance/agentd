@@ -1,5 +1,6 @@
 // Run records in `<agent>/runs`: one root message per run key, labelled so the daemon can find
 // a thread's runs (and its harness session) after a restart. The board is the durable state.
+import { createHash } from 'node:crypto'
 import { block, type Board, type MessageView } from '@vercel/board'
 import { isOutage } from '../harness/errors.ts'
 
@@ -74,7 +75,14 @@ export const LABEL = {
   session: 'agentd.session',
   /** Why a run is `failed` or `silent` (see `Settlement.reason`). */
   reason: 'agentd.reason',
+  /** Which folder the session ran in (`cwdKey`): a session resumes only in the folder it was made in. */
+  cwd: 'agentd.cwd',
 } as const
+
+/** A folder as a run-record label: a short hash, so the path itself isn't on the board. */
+export function cwdKey(dir: string): string {
+  return createHash('sha256').update(dir).digest('hex').slice(0, 16)
+}
 
 export interface RunRecord {
   /** The record's message ID in `<agent>/runs`. */
@@ -86,6 +94,8 @@ export interface RunRecord {
   /** The batch's message IDs, from the record's block. */
   items: string[]
   reason: string | undefined
+  /** `cwdKey` of the folder its session ran in; absent on records from before agents had `cwd`. */
+  cwd: string | undefined
   /** When the record was written (ISO time). */
   createdAt: string
 }
@@ -124,7 +134,7 @@ function toRecord(m: MessageView): RunRecord | null {
   // Any version's block: records written before an upgrade are read the same way.
   const data = m.blocks.find((b) => b.schema === RUN_SCHEMA_NAME)?.data
   const items = Array.isArray(data?.items) ? data.items.filter((i): i is string => typeof i === 'string') : []
-  return { id: m.id, key, thread, status, session: l[LABEL.session] || undefined, items, reason: l[LABEL.reason] || undefined, createdAt: m.createdAt }
+  return { id: m.id, key, thread, status, session: l[LABEL.session] || undefined, items, reason: l[LABEL.reason] || undefined, cwd: l[LABEL.cwd] || undefined, createdAt: m.createdAt }
 }
 
 export class RunRecords {
@@ -175,9 +185,10 @@ export class RunRecords {
     return r
   }
 
-  async setSession(record: RunRecord, session: string): Promise<void> {
-    await this.handle.label(record.id, { set: { [LABEL.session]: session } })
+  async setSession(record: RunRecord, session: string, cwd?: string): Promise<void> {
+    await this.handle.label(record.id, { set: { [LABEL.session]: session, ...(cwd ? { [LABEL.cwd]: cwd } : {}) } })
     record.session = session
+    if (cwd) record.cwd = cwd
   }
 
   /**

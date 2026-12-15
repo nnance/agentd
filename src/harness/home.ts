@@ -12,6 +12,13 @@ export function harnessLogFile(root: string, agent: string): string {
   return join(root, 'agents', agent, 'logs', 'harness.log')
 }
 
+/** agentd's own folder for an agent (logs, home): `<root>/agents/<agent>`. Never the agent's `cwd`. */
+export async function prepareAgentDir(root: string, agent: string): Promise<string> {
+  const dir = join(root, 'agents', agent)
+  await mkdir(dir, { recursive: true })
+  return dir
+}
+
 /** Creates the home and (re)writes the context file from the agent's instructions. */
 export async function prepareHome(root: string, agent: string, contextFile: string, instructions: string, rules?: string): Promise<string> {
   const dir = agentHome(root, agent)

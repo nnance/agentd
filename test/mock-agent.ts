@@ -53,6 +53,8 @@ const { values } = parseArgs({
     'no-bypass': { type: 'boolean', default: false },
     auth: { type: 'string' },
     'follow-up-silent': { type: 'boolean', default: false },
+    /** Advertise no `systemPrompt` session capability (no appended system prompt). */
+    'no-append': { type: 'boolean', default: false },
   },
 })
 const statePath = values.state!
@@ -197,7 +199,7 @@ const app = acp
     agentCapabilities: {
       loadSession: true,
       mcpCapabilities: { http: true, sse: false },
-      sessionCapabilities: { resume: {}, close: {}, systemPrompt: {} },
+      sessionCapabilities: { resume: {}, close: {}, ...(values['no-append'] ? {} : { systemPrompt: {} }) },
       ...(values.auth ? { auth: { status: {} } } : {}),
     },
     authMethods: [],
@@ -218,11 +220,13 @@ const app = acp
     save(s)
     servers.set(sessionId, params.mcpServers)
     cancels.set(sessionId, new AbortController())
-    record('new', { sessionId, cwd: params.cwd, systemPrompt: s[sessionId]!.systemPrompt, meta: params._meta ?? null })
+    record('new', { sessionId, cwd: params.cwd, processCwd: process.cwd(), systemPrompt: s[sessionId]!.systemPrompt, meta: params._meta ?? null })
     return { sessionId, modes: modeState() }
   })
   .onRequest(acp.methods.agent.session.resume, ({ params }) => {
-    if (!load()[params.sessionId]) throw notFound(params.sessionId)
+    const found = load()[params.sessionId]
+    // Like Claude Code, which keeps sessions per project folder: another cwd doesn't find it.
+    if (!found || found.cwd !== params.cwd) throw notFound(params.sessionId)
     servers.set(params.sessionId, params.mcpServers ?? [])
     cancels.set(params.sessionId, new AbortController())
     record('resume', { sessionId: params.sessionId, meta: params._meta ?? null })
@@ -230,7 +234,7 @@ const app = acp
   })
   .onRequest(acp.methods.agent.session.load, async ({ params, client }) => {
     const sess = load()[params.sessionId]
-    if (!sess) throw notFound(params.sessionId)
+    if (!sess || sess.cwd !== params.cwd) throw notFound(params.sessionId)
     servers.set(params.sessionId, params.mcpServers)
     cancels.set(params.sessionId, new AbortController())
     for (const t of sess.turns)

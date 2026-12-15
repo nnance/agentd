@@ -1,5 +1,5 @@
 // agentd configuration: `defineConfig` for `agentd.config.ts`, validation, and the loader.
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
@@ -62,6 +62,11 @@ const slack = z
 const agent = z
   .object({
     instructions: z.string().min(1),
+    /**
+     * Run the agent's sessions in this folder (a project checkout: its CLAUDE.md, `.claude`
+     * settings and skills load) instead of agentd's home for it. agentd writes nothing there.
+     */
+    cwd: z.string().min(1).optional(),
     harness: z.enum(['claude-code']).optional(),
     permissionMode: permissionMode.optional(),
     /** `private`: the agent's channels are closed to everyone but you. `team`: left open to the team. Default: `board.private`. */
@@ -192,8 +197,25 @@ export function parseConfig(input: unknown, baseDir = process.cwd()): AgentdConf
     }
     harnesses[id] = { ...rest, command: cmd, args: argv }
   }
+  const agents: Parsed['agents'] = {}
+  for (const [agent, a] of Object.entries(c.agents)) {
+    if (a.cwd === undefined) {
+      agents[agent] = a
+      continue
+    }
+    const dir = abs(a.cwd)
+    let st
+    try {
+      st = statSync(dir)
+    } catch {
+      throw new ConfigError(`invalid agentd config:\n  agents.${agent}.cwd: ${dir} does not exist`)
+    }
+    if (!st.isDirectory()) throw new ConfigError(`invalid agentd config:\n  agents.${agent}.cwd: ${dir} is not a directory`)
+    agents[agent] = { ...a, cwd: dir }
+  }
   return {
     ...c,
+    agents,
     harnesses,
     board: boardConfig(c.board, abs),
     home: c.home ? abs(c.home) : join(homedir(), '.agentd'),
@@ -255,6 +277,7 @@ export function agentSettings(config: AgentdConfig, agent: string): AgentSetting
     sendsPerHour: a.sendsPerHour ?? DEFAULT_SENDS_PER_HOUR,
     slack: a.slack,
     linkNotice: a.linkNotice ?? true,
+    cwd: a.cwd,
   } satisfies AgentSettings
 }
 
@@ -278,6 +301,8 @@ export interface AgentSettings {
   sendsPerHour: number
   slack: SlackConfig | undefined
   linkNotice: boolean
+  /** The project folder sessions run in (absolute), or undefined for agentd's home for the agent. */
+  cwd: string | undefined
 }
 
 function isValidTimezone(tz: string): boolean {

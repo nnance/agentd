@@ -1,11 +1,11 @@
 // The daemon: one board, one toolkit server, and one supervised inbox worker per agent.
 import type { Board } from '@vercel/board'
-import { accessError, checkOwner, credentialSource, ensurePrivate, ensureTeamVisible, identify, retryDelayMs, type BoardIdentity } from './board/access.ts'
+import { accessError, boardCli, checkOwner, credentialSource, ensurePrivate, ensureTeamVisible, identify, retryDelayMs, type BoardIdentity } from './board/access.ts'
 import { openBoard, prepareAgent, registerSchemas, type AgentProfile, type OpenBoard } from './board/gateway.ts'
 import { agentSettings, type AgentdConfig, type AgentSettings } from './config/index.ts'
 import { describeCategory } from './harness/errors.ts'
 import { createDriver } from './harness/index.ts'
-import { harnessLogFile, prepareHome } from './harness/home.ts'
+import { agentHome, harnessLogFile, prepareAgentDir, prepareHome } from './harness/home.ts'
 import type { HarnessDriver } from './harness/types.ts'
 import { InboxLoop } from './ingest/loop.ts'
 import { createLogger, errorText, type Logger } from './log.ts'
@@ -95,7 +95,7 @@ export class Daemon {
     if (config.board.kind === 'hosted' && identity.kind !== 'person')
       log.warn('the board knows the daemon as a deployment, not a person: private channels and `vercel board` reads may not work', { as: identity.kind })
     await this.boardCall(() => registerSchemas(team))
-    const cli = config.board.kind === 'hosted' ? 'vercel board' : 'npx vb'
+    const cli = boardCli(config.board)
     const ownerCheck = checkOwner(config.owner.actor, identity, config.board.kind)
     if (ownerCheck.state === 'different') log.warn(ownerCheck.warning, { owner: config.owner.actor, signedInAs: identity.principal })
     log.info('owner', { owner: this.owner(), from: config.owner.actor ? 'owner.actor' : 'the person agentd signs in as' })
@@ -153,13 +153,21 @@ export class Daemon {
     const { initialMs, maxMs } = this.opts.retry ?? { initialMs: 1000, maxMs: 60_000 }
     const outage = new Outage(name, this.opts.outageRetry ?? { initialMs: 30_000, maxMs: 15 * 60_000 }, log)
     let backoff = initialMs
+    const cwdWarned = new Set<string>()
     while (!signal.aborted) {
       try {
         const team = this.board!.team
         const profile = await prepareAgent(team, name)
-        log.info('agent profile ready', { actor: profile.actor, channels: Object.values(profile.channels) })
+        log.info('agent profile ready', { actor: profile.actor, channels: Object.values(profile.channels), cwd: s.cwd ?? agentHome(config.home, name) })
         const policy = { respondTo: s.respondTo, slack: s.slack !== undefined }
-        const home = await prepareHome(config.home, name, driver.contextFile, s.instructions, contextRules(policy))
+        // With `cwd`, the session runs in the project checkout and agentd writes nothing there:
+        // instructions and rules go in the appended system prompt (or the first prompt, if the
+        // harness can't append). Otherwise agentd's home for the agent, with its context file.
+        let home: string
+        if (s.cwd) {
+          await prepareAgentDir(config.home, name)
+          home = s.cwd
+        } else home = await prepareHome(config.home, name, driver.contextFile, s.instructions, contextRules(policy))
         const trust: TrustContext = {
           agentActor: profile.actor,
           owner: this.owner(),
@@ -177,7 +185,11 @@ export class Daemon {
           limits: s.limits,
           permissionMode: s.permissionMode,
           log,
-          systemPrompt: systemPrompt({ agent: name, owner: this.owner(), timezone: config.owner.timezone, contextFile: driver.contextFile, policy }),
+          defaultHome: agentHome(config.home, name),
+          cwdWarned,
+          systemPrompt: s.cwd
+            ? `${systemPrompt({ agent: name, owner: this.owner(), timezone: config.owner.timezone, contextFile: driver.contextFile, policy, project: { cwd: s.cwd, instructions: s.instructions } })}\n\n${contextRules(policy)}`
+            : systemPrompt({ agent: name, owner: this.owner(), timezone: config.owner.timezone, contextFile: driver.contextFile, policy }),
           gate: { agent: name, trust, policy: { respondTo: s.respondTo, allow: s.allow }, respondWhen: s.respondWhen },
           sendsPerHour: s.sendsPerHour,
           ...(s.linkNotice && s.respondTo !== 'anyone' ? { notices: new LinkNotices(profile.handle, name, s.respondTo, log) } : {}),
@@ -237,9 +249,10 @@ export class Daemon {
     const signal = this.abort.signal
     this.checks.push(
       (async () => {
-        const first = await checkSync(api, channel, cfg, { create: true })
-        logSync(log, name, channel, cfg, first)
-        await watchSync(api, channel, cfg, first, { agent: name, log, everyMs: this.opts.syncRecheckMs ?? 60_000, signal })
+        const board = this.config.board.name
+        const first = await checkSync(api, channel, cfg, { create: true, board })
+        logSync(log, name, channel, cfg, first, board)
+        await watchSync(api, channel, cfg, first, { agent: name, board, log, everyMs: this.opts.syncRecheckMs ?? 60_000, signal })
       })().catch((e: unknown) => log.warn('Slack mirror check failed', { error: errorText(e) })),
     )
   }

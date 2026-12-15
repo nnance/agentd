@@ -15,14 +15,19 @@ import { addresses, gate, type BatchItem, type GateOptions } from '../trust/gate
 import type { LinkNotices } from '../trust/notice.ts'
 import { sentInLastHour } from './governor.ts'
 import { followUpPrompt, pointerPrompt } from './prompt.ts'
-import { isSettled, type RunRecord, type RunRecords, type RunStatus, type Settlement } from './records.ts'
+import { cwdKey, isSettled, type RunRecord, type RunRecords, type RunStatus, type Settlement } from './records.ts'
 
 export interface RunnerOptions {
   profile: AgentProfile
   records: RunRecords
   driver: HarnessDriver
   toolkit: Toolkit
+  /** The folder sessions run in: agentd's home for the agent, or the agent's `cwd`. */
   home: string
+  /** Where sessions ran before agents had `cwd` (records without a cwd label): agentd's home for the agent. */
+  defaultHome?: string
+  /** Threads already warned about a cwd change, kept by the daemon across loop restarts. */
+  cwdWarned?: Set<string>
   systemPrompt: string
   limits: Limits
   /** The permission mode sessions are put in (see `OpenRequest.permissionMode`). */
@@ -64,11 +69,14 @@ const EARLY_STOPS = new Set<string>(['refusal', 'max_tokens', 'max_turn_requests
 
 export class Runner {
   private readonly o: RunnerOptions
+  /** Threads already warned that their session can't continue in a new cwd (shared across the agent's runners). */
+  private readonly cwdWarned: Set<string>
   /** People refused as not the owner since start: the first time each is a warning. */
   private readonly refusedPersons = new Set<string>()
 
   constructor(options: RunnerOptions) {
     this.o = options
+    this.cwdWarned = options.cwdWarned ?? new Set()
   }
 
   async run(item: InboxItemView, signal: AbortSignal): Promise<RunResult> {
@@ -131,13 +139,23 @@ export class Runner {
       await records.settle(stale, { status: 'interrupted', sends: 0, reason: 'superseded' })
       log.info('interrupted run superseded', { superseded: stale.key.slice(0, 12) })
     }
-    const lastSession = sessionToContinue(past)
+    const here = cwdKey(this.o.home)
+    let lastSession = sessionToContinue(past)
+    const last = lastSession ? past.find((r) => r.session === lastSession) : undefined
+    if (lastSession && (last?.cwd ?? cwdKey(this.o.defaultHome ?? this.o.home)) !== here) {
+      // Sessions live in the folder they were made in (Claude Code keeps them per project): the
+      // agent's cwd changed, so this thread starts a new session rather than fail to resume.
+      if (!this.cwdWarned.has(batch.thread)) log.warn('the agent\'s cwd changed since this thread\'s session: starting a new session')
+      this.cwdWarned.add(batch.thread)
+      lastSession = undefined
+    }
     // A record of this batch still `running` is this run, repeated after a crash: carry on with it.
     // Otherwise a new attempt (the batch ran before and the agent could not run, or it was interrupted).
     const record =
       same.find((r) => r.status === 'running') ??
       (await records.start({ key, thread: batch.thread, items: batch.items, attempt: same.length, ...(lastSession ? { session: lastSession } : {}) }))
-    const sessionId = record.session ?? lastSession
+    // A repeated run whose session was made in another folder starts a new one too.
+    const sessionId = record.session && record.cwd !== undefined && record.cwd !== here ? undefined : (record.session ?? lastSession)
     log.info('run started', { items: batch.items.length, resume: sessionId ?? null, ...(same.length ? { attempt: same.length } : {}) })
     const typing = this.keepTyping(batch.thread)
 
@@ -179,7 +197,7 @@ export class Runner {
         if (isOutage(category)) return await this.unavailable(record, batch.items, category, tool.sends, e, log)
         throw e
       }
-      if (session.sessionId !== record.session) await records.setSession(record, session.sessionId)
+      if (session.sessionId !== record.session || record.cwd !== here) await records.setSession(record, session.sessionId, here)
       log.info('session open', { session: session.sessionId, resumed: session.resumed, mode: session.mode ?? null })
       let end = await this.supervise(session, pointerPrompt(batch, decision), signal, deadline)
       // A turn that ended with nothing sent, but with text the model wrote to nobody, or with
