@@ -1,5 +1,6 @@
 // The daemon: one board, one toolkit server, and one supervised inbox worker per agent.
 import type { Board } from '@vercel/board'
+import { accessError, credentialSource, ensurePrivate, identify, retryDelayMs, type BoardIdentity } from './board/access.ts'
 import { openBoard, prepareAgent, registerSchemas, type AgentProfile, type OpenBoard } from './board/gateway.ts'
 import { agentSettings, type AgentdConfig } from './config/index.ts'
 import { describeCategory } from './harness/errors.ts'
@@ -43,6 +44,8 @@ export class Daemon {
   /** Login checks still running; `stop()` waits for them. */
   private checks: Promise<void>[] = []
   private starting: Promise<void> | undefined
+  /** Who the daemon is on the board (set at start). */
+  identity: BoardIdentity | undefined
 
   constructor(config: AgentdConfig, options: DaemonOptions = {}) {
     this.config = config
@@ -64,7 +67,34 @@ export class Daemon {
   private async doStart(): Promise<void> {
     const { config, log } = this
     this.board = this.opts.board ?? openBoard(config.board)
-    await registerSchemas(this.board.team)
+    if (this.board.cleared?.length)
+      log.warn('ignoring board variables in the environment: the config says which board', { cleared: this.board.cleared })
+    const team = this.board.team
+    // One cheap authenticated call first, so bad credentials or a wrong team fail here, clearly.
+    const identity = (this.identity = await this.boardCall(() => identify(team)))
+    log.info('on the board', {
+      board: config.board.name,
+      kind: config.board.kind,
+      ...(identity.team ? { team: identity.team } : config.board.team ? { team: config.board.team } : {}),
+      ...(identity.url ? { url: identity.url } : {}),
+      actor: identity.actor,
+      principal: identity.principal,
+      as: identity.kind,
+      ...(config.board.kind === 'hosted' ? { credential: credentialSource() } : {}),
+      private: config.board.private,
+    })
+    if (config.board.kind === 'hosted' && identity.kind !== 'person')
+      log.warn('the board knows the daemon as a deployment, not a person: private channels and `vercel board` reads may not work', { as: identity.kind })
+    await this.boardCall(() => registerSchemas(team))
+    if (config.board.private) {
+      const cli = config.board.kind === 'hosted' ? 'vercel board' : 'npx vb'
+      for (const name of Object.keys(config.agents)) {
+        const p = await this.boardCall(() => ensurePrivate(team, name, identity, cli))
+        if (p.state === 'made') log.info('made the agent\'s channels private', { agent: name, channels: `${name}/`, grants: p.grants })
+        else log.info('the agent\'s channels are private', { agent: name, channels: `${name}/`, lock: p.lock })
+        if (p.state === 'private' && p.alsoLetIn.length) log.warn('grants also let others into the agent\'s channels', { agent: name, grants: p.alsoLetIn })
+      }
+    }
     this.toolkit = new Toolkit(log.child({ component: 'toolkit' }))
     await this.toolkit.start()
     const ready: Promise<void>[] = []
@@ -106,6 +136,7 @@ export class Daemon {
       try {
         const team = this.board!.team
         const profile = await prepareAgent(team, name)
+        log.info('agent profile ready', { actor: profile.actor, channels: Object.values(profile.channels) })
         const home = await prepareHome(config.home, name, driver.contextFile, s.instructions)
         const records = new RunRecords(profile.handle, profile.channels.runs, name)
         const runner = new Runner({
@@ -117,7 +148,7 @@ export class Daemon {
           limits: s.limits,
           permissionMode: s.permissionMode,
           log,
-          systemPrompt: systemPrompt({ agent: name, owner: config.owner.actor, timezone: config.owner.timezone, contextFile: driver.contextFile }),
+          systemPrompt: systemPrompt({ agent: name, owner: config.owner.actor ?? this.identity?.principal ?? 'the board owner', timezone: config.owner.timezone, contextFile: driver.contextFile }),
           ...(this.opts.cancelGraceMs !== undefined ? { cancelGraceMs: this.opts.cancelGraceMs } : {}),
           ...(this.opts.checkpoint ? { checkpoint: this.opts.checkpoint } : {}),
         })
@@ -137,16 +168,28 @@ export class Daemon {
       } catch (e) {
         if (signal.aborted) return
         firstAttempt()
-        log.error('agent loop failed; restarting', { error: errorText(e), retryInMs: backoff })
-        await sleep(backoff, signal)
+        // A 429 says how long to wait (`retryAfter`); an access error says what to fix.
+        const wait = retryDelayMs(e, backoff)
+        const access = accessError(e, config.board)
+        log.error('agent loop failed; restarting', { error: errorText(e), retryInMs: wait, ...(access ? { fix: access.fix } : {}) })
+        await sleep(wait, signal)
         backoff = Math.min(backoff * 2, maxMs)
-        if (config.board.url && !this.opts.board && !signal.aborted) {
+        if (config.board.kind === 'url' && !this.opts.board && !signal.aborted) {
           // A restarted `vb serve` has a new token: a new client reads it.
           const old = this.board
           this.board = openBoard(config.board)
           await old?.close().catch(() => {})
         }
       }
+    }
+  }
+
+  /** A board call at startup: an access failure becomes a `BoardAccessError` naming the fix. */
+  private async boardCall<T>(f: () => Promise<T>): Promise<T> {
+    try {
+      return await f()
+    } catch (e) {
+      throw accessError(e, this.config.board) ?? e
     }
   }
 

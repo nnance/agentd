@@ -1,5 +1,6 @@
 // agentd command line (loaded by cli.ts).
 import { parseArgs } from 'node:util'
+import { BoardAccessError } from './board/access.ts'
 import { ConfigError, loadConfig } from './config/index.ts'
 import { Daemon } from './daemon.ts'
 import { createLogger, errorText } from './log.ts'
@@ -60,7 +61,7 @@ async function main(argv: string[]): Promise<number> {
     try {
       await daemon.start()
     } catch (e) {
-      log.error('startup failed', { error: errorText(e) })
+      log.error('startup failed', { error: errorText(e, 1000), ...(e instanceof BoardAccessError ? { fix: e.fix } : {}) })
       if (!stopping) stopping = daemon.stop().catch(() => {})
       await stopping
       return 1

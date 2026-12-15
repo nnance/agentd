@@ -42,9 +42,34 @@ const limits = z.object({
 const schema = z
   .object({
     board: z
-      .object({ name: z.string().min(1), dir: z.string().min(1).optional(), url: z.url().optional() })
-      .refine((b) => (b.dir === undefined) !== (b.url === undefined), 'set exactly one of `dir` (local board) or `url` (vb serve)'),
-    owner: z.object({ actor: z.string().min(1), timezone: z.string().refine(isValidTimezone, 'unknown time zone (use an IANA name such as Europe/London)') }),
+      .object({
+        /** The board's name. Hosted: a board of the team's, made on first use. */
+        name: z.string().min(1),
+        /** A local board in this folder (SQLite, in-process). */
+        dir: z.string().min(1).optional(),
+        /** A board served elsewhere (`vb serve`). */
+        url: z.url().optional(),
+        /** Hosted only: the Vercel team, by ID (`team_…`) or slug. Default: as the board SDK finds it (see README). */
+        team: z.string().min(1).optional(),
+        /**
+         * Close each agent's channels (`<agent>/…`) to everyone but you. Default: true on a hosted
+         * board, false otherwise. Needs a person's credentials (hosted, or `vb serve`), not `dir`.
+         */
+        private: z.boolean().optional(),
+      })
+      .strict()
+      .superRefine((b, ctx) => {
+        if (b.dir !== undefined && b.url !== undefined)
+          ctx.addIssue({ code: 'custom', message: 'set at most one of `dir` (local board) or `url` (vb serve); neither is a hosted Vercel board' })
+        if (b.team !== undefined && (b.dir !== undefined || b.url !== undefined))
+          ctx.addIssue({ code: 'custom', path: ['team'], message: '`team` is for a hosted board only (no `dir` or `url`)' })
+        if (b.private === true && b.dir !== undefined)
+          ctx.addIssue({ code: 'custom', path: ['private'], message: 'a `dir` board has no people to keep out, and cannot make private channels: leave `private` out' })
+      }),
+    owner: z.object({
+      /** Who the agent works for, as an actor ID. Default: the person whose credentials the daemon uses (hosted, `vb serve`). */
+      actor: z.string().min(1).optional(),
+      timezone: z.string().refine(isValidTimezone, 'unknown time zone (use an IANA name such as Europe/London)') }),
     harnesses: z.object({ 'claude-code': harness.optional() }).strict().default({ 'claude-code': { env: {} } }),
     defaults: z.object({ harness: z.enum(['claude-code']).default('claude-code'), limits }),
     agents: z.record(
@@ -70,7 +95,10 @@ type Parsed = z.output<typeof schema>
 export type HarnessId = keyof Parsed['harnesses']
 /** A harness's settings after `parseConfig`: command and args filled in, paths absolute. */
 export type HarnessConfig = Omit<z.output<typeof harness>, 'command' | 'args'> & { command: string; args: string[] }
-export type AgentdConfig = Omit<Parsed, 'harnesses'> & { home: string; harnesses: { [K in HarnessId]?: HarnessConfig } }
+/** Where the board is: `local()` in a folder, a `vb serve` URL, or Vercel's hosted service. */
+export type BoardKind = 'dir' | 'url' | 'hosted'
+export type BoardConfig = Parsed['board'] & { kind: BoardKind; private: boolean }
+export type AgentdConfig = Omit<Parsed, 'harnesses' | 'board'> & { home: string; board: BoardConfig; harnesses: { [K in HarnessId]?: HarnessConfig } }
 export type PermissionMode = (typeof PERMISSION_MODES)[number]
 export type Limits = z.output<typeof limits>
 
@@ -117,9 +145,14 @@ export function parseConfig(input: unknown, baseDir = process.cwd()): AgentdConf
   return {
     ...c,
     harnesses,
-    board: { ...c.board, ...(c.board.dir ? { dir: abs(c.board.dir) } : {}) },
+    board: boardConfig(c.board, abs),
     home: c.home ? abs(c.home) : join(homedir(), '.agentd'),
   }
+}
+
+function boardConfig(b: Parsed['board'], abs: (p: string) => string): BoardConfig {
+  const kind: BoardKind = b.dir !== undefined ? 'dir' : b.url !== undefined ? 'url' : 'hosted'
+  return { ...b, ...(b.dir !== undefined ? { dir: abs(b.dir) } : {}), kind, private: b.private ?? kind === 'hosted' }
 }
 
 /** The entry of the claude-agent-acp adapter installed with agentd (its `bin`). */

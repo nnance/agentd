@@ -45,7 +45,7 @@ export interface TestConfigOptions {
   flags?: string[]
   /** Agent names (default: just `assistant`). */
   agents?: string[]
-  board?: { name: string; dir?: string; url?: string }
+  board?: AgentdConfigInput['board']
 }
 
 export function testConfig(dir: string, opts: TestConfigOptions = {}): AgentdConfigInput {

@@ -2,7 +2,7 @@
 // The test and the daemon open the same local() board folder (SQLite); a post from this process
 // reaches the daemon's inbox.wait within a few seconds (checked in Phase 1).
 import { spawn, type ChildProcess } from 'node:child_process'
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -178,43 +178,141 @@ describe('daemon as a child process', () => {
     expect(err).not.toMatch(/at .*\.ts:\d+/)
   })
 
-  it('board.url: a daemon on `vb serve` answers; stderr is JSON lines only', async () => {
+  it('board.url: a daemon on `vb serve` answers its owner\'s own (unprofiled) posts; stderr is JSON lines only', async () => {
     const dir = tempDir()
     dirs.push(dir)
-    // vb serve keeps its token under $HOME/.config/board/local: a home of the test's own.
-    const home = join(dir, 'home')
-    mkdirSync(home)
-    const port = await freePort()
-    const serve = spawn(process.execPath, [VB, 'serve', '--dir', join(dir, 'served'), '--port', String(port), '--no-inspect', '--no-open'], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, HOME: home },
-    })
-    children.push(serve)
-    const url = `http://127.0.0.1:${port}/api/board`
-    const saved = { url: process.env.BOARD_URL, token: process.env.BOARD_TOKEN }
-    const keepAlive = setInterval(() => {}, 1000)
+    const vb = await vbServe(dir)
     try {
-      const tokenFile = await waitFor(() => {
-        const d = join(home, '.config', 'board', 'local')
-        const f = readdirSync(d).find((n) => n.endsWith('.json'))
-        return f && join(d, f)
-      }, 'vb serve token', 20_000)
       const path = join(dir, 'agentd.config.ts')
-      writeFileSync(path, `export default ${JSON.stringify(testConfig(dir, { board: { name: 'test', url } }), null, 2)}\n`)
-      const d = await startDaemon(path, { HOME: home, BOARD_URL: undefined, BOARD_TOKEN: undefined })
-      process.env.BOARD_URL = url
-      process.env.BOARD_TOKEN = (JSON.parse(readFileSync(tokenFile, 'utf8')) as { token: string }).token
-      const team = board({ name: 'test' })
-      const root = await team.as('owner').post('assistant/chat', 'over http')
+      writeFileSync(path, `export default ${JSON.stringify(testConfig(dir, { board: { name: 'test', url: vb.url } }), null, 2)}\n`)
+      const d = await startDaemon(path, { HOME: vb.home, BOARD_URL: undefined, BOARD_TOKEN: undefined })
+      const team = vb.client()
+      // The owner posts as themselves, no profile: on a hosted board that is the same person the
+      // daemon's credentials are (`vercel board post`), and the agent must still take it as theirs.
+      const root = await team.post('assistant/chat', 'over http')
+      expect(root.by.profile).toBeNull()
       // Over vb serve, profiles are the serving user's: by.actor is `local:user:<user>+assistant`.
       const agentReplies = async () => (await team.thread(root.id)).replies.filter((m) => m.by.profile === 'assistant')
       await waitFor(async () => (await agentReplies()).length === 1, 'reply over vb serve', 30_000)
       expect((await agentReplies()).map((m) => m.text)).toEqual(['ack: over http'])
+      expect((await agentReplies())[0]!.by.principal).toBe(root.by.principal)
+      expect(d.stderr()).toMatch(/"msg":"on the board".*"kind":"url".*"actor":"local:user:[^"+]+","principal":"local:user:/)
+      expect(d.stderr()).toMatch(/"msg":"agent profile ready".*"actor":"local:user:[^"]+\+assistant"/)
       d.child.kill('SIGTERM')
       expect(await d.exited).toEqual({ code: 0, signal: null })
       const lines = d.stderr().trim().split('\n')
       expect(lines.filter((l) => !isJson(l))).toEqual([])
     } finally {
+      await vb.stop()
+    }
+  }, 90_000)
+
+  // board.private, checked against vb serve's real grants (the same protocol as Vercel's; a
+  // person principal, `local:user:<user>`, as `vercel login` gives `vercel:user:<id>`).
+  it('board.private: the agent\'s channels are closed to everyone else; a restart writes nothing; open channels are refused', async () => {
+    const dir = tempDir()
+    dirs.push(dir)
+    const vb = await vbServe(dir)
+    try {
+      const path = join(dir, 'agentd.config.ts')
+      writeFileSync(path, `export default ${JSON.stringify(testConfig(dir, { board: { name: 'test', url: vb.url, private: true } }), null, 2)}\n`)
+      const env = { HOME: vb.home, BOARD_URL: undefined, BOARD_TOKEN: undefined }
+      const d1 = await startDaemon(path, env)
+      expect(d1.stderr()).toContain('"msg":"made the agent\'s channels private"')
+      const team = vb.client()
+      const reaching = (await team.grants()).filter((g) => Object.keys(g.can).some((at) => at.startsWith('assistant')))
+      expect(reaching.map((g) => [g.principals.map((p) => p.kind), g.can])).toEqual([
+        [['user'], { 'assistant/': 'all' }],
+        [['everyone'], { 'assistant/': [] }],
+      ])
+      for (const c of ['assistant/chat', 'assistant/events', 'assistant/runs']) {
+        expect((await team.explain(c, { user: 'someone-else' })).can).toEqual([])
+        expect((await team.explain(c)).can).toContain('read')
+      }
+      const root = await team.post('assistant/chat', 'private hello')
+      await waitFor(async () => (await team.thread(root.id)).replies.some((m) => m.by.profile === 'assistant'), 'reply in the private channel', 30_000)
+      d1.child.kill('SIGTERM')
+      expect(await d1.exited).toEqual({ code: 0, signal: null })
+
+      const d2 = await startDaemon(path, env)
+      expect(d2.stderr()).toContain('"msg":"the agent\'s channels are private"')
+      expect((await team.grants()).length).toBe(5) // g1-g3, and the pair from the first start
+      d2.child.kill('SIGTERM')
+      expect(await d2.exited).toEqual({ code: 0, signal: null })
+
+      // A channel someone made open before agentd's first start: refused, with the fix, exit 1.
+      await team.createChannel('helper/chat')
+      const path2 = join(dir, 'agentd-helper.config.ts')
+      writeFileSync(path2, `export default ${JSON.stringify(testConfig(dir, { agents: ['helper'], board: { name: 'test', url: vb.url, private: true } }), null, 2)}\n`)
+      const r = await runToExit(path2, env)
+      expect(r.code).toBe(1)
+      const failed = r.stderr.split('\n').filter(isJson).map((l) => JSON.parse(l) as { msg: string; error?: string; fix?: string }).find((l) => l.msg === 'startup failed')
+      expect(failed?.error).toMatch(/helper\/chat is already on the board and open to everyone on the team/)
+      expect(failed?.fix).toContain("npx vb grants create --everyone --can 'helper/=none'")
+      expect((await team.grants()).length).toBe(5)
+    } finally {
+      await vb.stop()
+    }
+  }, 120_000)
+
+  // Hosted mode with no credentials. Nothing reaches the network: the SDK finds no login first.
+  it('hosted, not logged in: exits 1 at startup, naming vercel login, BOARD_TOKEN and where the team comes from', async () => {
+    const dir = tempDir()
+    dirs.push(dir)
+    const home = join(dir, 'home')
+    mkdirSync(home)
+    const path = join(dir, 'agentd.config.ts')
+    writeFileSync(path, `export default ${JSON.stringify(testConfig(dir, { board: { name: 'agents' } }), null, 2)}\n`)
+    const r = await runToExit(path, {
+      HOME: home,
+      XDG_DATA_HOME: join(home, '.local', 'share'),
+      BOARD_URL: 'http://127.0.0.1:9/api/board', // stale: hosted mode must not use it
+      BOARD_TOKEN: undefined,
+      VERCEL_AUTH_TOKEN: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
+      VERCEL: undefined,
+      VERCEL_ORG_ID: undefined,
+    })
+    expect(r.code).toBe(1)
+    const lines = r.stderr.trim().split('\n')
+    expect(lines.filter((l) => !isJson(l))).toEqual([])
+    const logs = lines.map((l) => JSON.parse(l) as { msg: string; error?: string; fix?: string; cleared?: string[] })
+    expect(logs.find((l) => l.msg.startsWith('ignoring board variables'))?.cleared).toEqual(['BOARD_URL'])
+    const failed = logs.find((l) => l.msg === 'startup failed')!
+    expect(failed.error).toMatch(/can't sign in to the hosted board: .*not_logged_in/)
+    expect(failed.fix).toMatch(/vercel login/)
+    expect(failed.fix).toMatch(/BOARD_TOKEN/)
+    expect(failed.fix).toMatch(/board\.team .*VERCEL_ORG_ID .*\.vercel\/project\.json/)
+  }, 60_000)
+})
+
+/** A `vb serve` of the test's own, with its token in a HOME of its own; `client()` is this process's handle on it. */
+async function vbServe(dir: string) {
+  const home = join(dir, 'home')
+  mkdirSync(home)
+  const port = await freePort()
+  const serve = spawn(process.execPath, [VB, 'serve', '--dir', join(dir, 'served'), '--port', String(port), '--no-inspect', '--no-open'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, HOME: home },
+  })
+  children.push(serve)
+  const url = `http://127.0.0.1:${port}/api/board`
+  const saved = { url: process.env.BOARD_URL, token: process.env.BOARD_TOKEN }
+  const keepAlive = setInterval(() => {}, 1000)
+  const tokenFile = await waitFor(() => {
+    const d = join(home, '.config', 'board', 'local')
+    const f = existsSync(d) && readdirSync(d).find((n) => n.endsWith('.json'))
+    return f && join(d, f)
+  }, 'vb serve token', 20_000)
+  return {
+    url,
+    home,
+    client(): Board {
+      process.env.BOARD_URL = url
+      process.env.BOARD_TOKEN = (JSON.parse(readFileSync(tokenFile, 'utf8')) as { token: string }).token
+      return board({ name: 'test' })
+    },
+    async stop() {
       clearInterval(keepAlive)
       for (const [k, v] of [['BOARD_URL', saved.url], ['BOARD_TOKEN', saved.token]] as const) {
         if (v === undefined) delete process.env[k]
@@ -222,9 +320,21 @@ describe('daemon as a child process', () => {
       }
       serve.kill('SIGTERM')
       await new Promise((r) => (serve.exitCode !== null || serve.signalCode !== null ? r(undefined) : serve.once('exit', r)))
-    }
-  }, 90_000)
-})
+    },
+  }
+}
+
+/** Runs `agentd start` until it exits on its own (a startup failure). */
+async function runToExit(config: string, env: NodeJS.ProcessEnv): Promise<{ code: number | null; stderr: string }> {
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, AGENTD_LOG_LEVEL: 'info', ...env }
+  for (const [k, v] of Object.entries(env)) if (v === undefined) delete childEnv[k]
+  const child = spawn(process.execPath, [CLI, 'start', '--config', config], { stdio: ['ignore', 'ignore', 'pipe'], env: childEnv })
+  children.push(child)
+  let err = ''
+  child.stderr!.on('data', (d: Buffer) => (err += d.toString()))
+  const code = await new Promise<number | null>((r) => child.once('exit', (c) => r(c)))
+  return { code, stderr: err }
+}
 
 const VB = join(import.meta.dirname, '..', 'node_modules', '@vercel', 'board', 'dist', 'cli.mjs')
 

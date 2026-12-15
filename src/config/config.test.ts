@@ -40,10 +40,26 @@ describe('config', () => {
     expect(parseConfig(valid(), '/base').harnesses['claude-code']!.command).toBe('claude-agent-acp')
   })
 
-  it('requires exactly one of board.dir and board.url', () => {
-    expect(errorOf({ ...valid(), board: { name: 'x' } })).toMatch(/board: set exactly one of `dir`/)
-    expect(errorOf({ ...valid(), board: { name: 'x', dir: 'a', url: 'http://127.0.0.1:4100/api/board' } })).toMatch(/exactly one/)
-    expect(parseConfig({ ...valid(), board: { name: 'x', url: 'http://127.0.0.1:4100/api/board' } }).board.url).toBeDefined()
+  it('board: at most one of dir and url; neither is a hosted board', () => {
+    const hosted = parseConfig({ ...valid(), board: { name: 'x' } }).board
+    expect(hosted).toMatchObject({ name: 'x', kind: 'hosted', private: true })
+    expect(hosted.dir).toBeUndefined()
+    expect(errorOf({ ...valid(), board: { name: 'x', dir: 'a', url: 'http://127.0.0.1:4100/api/board' } })).toMatch(/board: set at most one of `dir`/)
+    expect(parseConfig({ ...valid(), board: { name: 'x', url: 'http://127.0.0.1:4100/api/board' } }).board).toMatchObject({ kind: 'url', private: false })
+    expect(parseConfig({ ...valid(), board: { name: 'x', dir: 'a' } }).board).toMatchObject({ kind: 'dir', private: false })
+  })
+
+  it('board: team is hosted only; private defaults to true on hosted and can be turned off', () => {
+    expect(parseConfig({ ...valid(), board: { name: 'x', team: 'acme' } }).board).toMatchObject({ kind: 'hosted', team: 'acme', private: true })
+    expect(parseConfig({ ...valid(), board: { name: 'x', private: false } }).board.private).toBe(false)
+    expect(parseConfig({ ...valid(), board: { name: 'x', url: 'http://127.0.0.1:4100/api/board', private: true } }).board.private).toBe(true)
+    expect(errorOf({ ...valid(), board: { name: 'x', dir: 'a', team: 'acme' } })).toMatch(/board.team: `team` is for a hosted board only/)
+    expect(errorOf({ ...valid(), board: { name: 'x', dir: 'a', private: true } })).toMatch(/board.private: a `dir` board/)
+    expect(errorOf({ ...valid(), board: { name: 'x', id: 'b' } })).toMatch(/board: Unrecognized key/)
+  })
+
+  it('owner.actor is optional (defaults to the credentials\' person at startup)', () => {
+    expect(parseConfig({ ...valid(), owner: { timezone: 'UTC' } }).owner.actor).toBeUndefined()
   })
 
   it('names the path of each problem', () => {

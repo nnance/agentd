@@ -2,8 +2,12 @@
 // `mark` = done. One worker per agent: batches run one at a time.
 import type { Board, InboxItemView } from '@vercel/board'
 import type { Logger } from '../log.ts'
+import { isCursorGone } from '../board/access.ts'
 import { errorText } from '../log.ts'
 import { groupByThread, isWake } from './batch.ts'
+
+/** `wait`'s answer when the board no longer knows the cursor (`cursor_expired`, `invalid_cursor`). */
+const CURSOR_GONE = Symbol('cursor gone')
 
 export interface InboxLoopOptions {
   handle: Board
@@ -48,6 +52,12 @@ export class InboxLoop {
       const work = items.filter((i) => this.failed.get(i.thread) !== i.version)
       if (work.length === 0) {
         const ev = await this.wait(cursor, this.o.waitTimeoutMs ?? 60_000, signal)
+        if (ev === CURSOR_GONE) {
+          // The board forgot the cursor (hosted keeps them for a while): the list is the truth.
+          log.warn('inbox cursor expired; listing the inbox again')
+          ;({ items, cursor } = await this.unread())
+          continue
+        }
         if (ev) cursor = ev.cursor
         if (!isWake(ev)) continue
         cursor = await this.settleDown(cursor, signal)
@@ -76,7 +86,8 @@ export class InboxLoop {
     if (this.o.debounceMs <= 0) return cursor
     for (;;) {
       const ev = await this.wait(cursor, this.o.debounceMs, signal)
-      if (!ev) return cursor
+      // A forgotten cursor ends the quiet time: the caller lists the inbox next anyway.
+      if (!ev || ev === CURSOR_GONE) return cursor
       cursor = ev.cursor
     }
   }
@@ -84,6 +95,8 @@ export class InboxLoop {
   /**
    * One `inbox.wait`, on a signal of its own linked to the loop's. The board may leave a listener
    * on the signal it is given; on the loop's long-lived signal those would pile up, one per wait.
+   * A wait longer than the hosted board's 25 s long-poll is split into polls by the SDK (0.81
+   * `WAIT_MAX_S`). `CURSOR_GONE` when the board no longer knows `after`.
    */
   private async wait(after: string, timeout: number, signal: AbortSignal) {
     const own = new AbortController()
@@ -92,6 +105,9 @@ export class InboxLoop {
     if (signal.aborted) own.abort()
     try {
       return await this.o.handle.inbox.wait({ after }, { timeout, signal: own.signal })
+    } catch (e) {
+      if (!signal.aborted && isCursorGone(e)) return CURSOR_GONE
+      throw e
     } finally {
       signal.removeEventListener('abort', abort)
     }

@@ -7,21 +7,36 @@ import { RUN_SCHEMA_VERSIONS, runSchemaDefinition } from '../runs/records.ts'
 export interface OpenBoard {
   team: Board
   close(): Promise<void>
+  /** Variables removed from the daemon's environment so they can't retarget the board (logged at startup). */
+  cleared?: string[]
 }
+
+/**
+ * Variables the board SDK reads that would override the config: `BOARD_URL` (any board, instead
+ * of the hosted one), `BOARD_PROFILE`/`BOARD_AVATAR` (the base handle would write as a profile).
+ * Credentials (`BOARD_TOKEN`, `vercel login`) and the team (`VERCEL_ORG_ID`) stay: the daemon
+ * needs them. The harness gets none of them (src/harness/env.ts).
+ */
+const RETARGETING_ENV = ['BOARD_URL', 'BOARD_PROFILE', 'BOARD_AVATAR'] as const
 
 /**
  * `dir`: an in-process `local()` board (SQLite in that folder; another process can open the same
  * folder). `url`: a board served elsewhere (`vb serve`), reached through `BOARD_URL`, which is how
- * `board()` finds one in this version.
+ * `board()` finds one in this version. Neither: the team's board on Vercel (`board({ name, team })`,
+ * made on first use), with the SDK's credentials (0.81: a deployment's OIDC token, `BOARD_TOKEN`,
+ * `VERCEL_AUTH_TOKEN`, then `vercel login`; never `VERCEL_TOKEN`).
  */
-export function openBoard(config: AgentdConfig['board']): OpenBoard {
-  if (config.dir) {
-    const backend = local({ dir: config.dir })
+export function openBoard(config: AgentdConfig['board'], env: NodeJS.ProcessEnv = process.env): OpenBoard {
+  if (config.kind === 'dir') {
+    const backend = local({ dir: config.dir! })
     return { team: board({ backend }), close: () => backend.close() }
   }
-  process.env.BOARD_URL = config.url
+  const cleared = RETARGETING_ENV.filter((k) => env[k] !== undefined && !(k === 'BOARD_URL' && env[k] === config.url))
+  for (const k of RETARGETING_ENV) delete env[k]
+  if (config.kind === 'url') env.BOARD_URL = config.url
   // An HTTP client: nothing to close (its long-polls end with the daemon's signal).
-  return { team: board({ name: config.name }), close: async () => {} }
+  const team = board({ name: config.name, ...(config.kind === 'hosted' && config.team ? { team: config.team } : {}) })
+  return { team, close: async () => {}, cleared }
 }
 
 /**
@@ -73,6 +88,7 @@ export function toolCan(agent: string): Record<string, ('read' | 'post' | 'react
 export async function prepareAgent(team: Board, agent: string): Promise<AgentProfile> {
   const channels = channelsOf(agent)
   const handle = team.as(agent)
+  // With board.private, `<agent>` was made private before this (access.ts): these are made under its lock.
   for (const c of [channels.chat, channels.events, channels.runs]) await team.createChannel(c)
   // Follow only what should wake the agent: not `<agent>/runs`, where the daemon keeps its records.
   // (Phase 1 builds followed the whole `<agent>/` subtree; drop that follow.)

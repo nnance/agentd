@@ -527,6 +527,25 @@ describe('daemon end to end: code review', () => {
   })
 }, 90_000)
 
+describe('daemon end to end: identity', () => {
+  // On a hosted board the owner's own posts (no profile) come from the same person the daemon's
+  // credentials are; other profiles of that person too. Only the agent's own profile is "self".
+  // Nothing compares actor formats: self is the boot record's `by.actor`, whatever it looks like.
+  it('the base actor and other profiles are others; only the agent profile is self', async () => {
+    const { dir, team, start } = sharedBoard()
+    const d = await start()
+    expect(d.identity).toMatchObject({ actor: 'board:client', principal: 'board:client' })
+    const fromBase = await team.post('assistant/chat', 'from the base actor')
+    const fromProfile = await team.as('colleague').post('assistant/chat', 'from another profile')
+    await waitFor(async () => (await repliesBy(team, fromBase.id, AGENT)).length === 1, 'answers the base actor')
+    await waitFor(async () => (await repliesBy(team, fromProfile.id, AGENT)).length === 1, 'answers another profile')
+    const own = await team.as('assistant').post('assistant/chat', 'the agent itself')
+    await waitFor(async () => (await unreadCount(team, 'assistant')) === 0, 'inbox clear')
+    expect(await repliesBy(team, own.id, AGENT)).toHaveLength(0)
+    expect(mockLog(dir).filter((e) => e.event === 'prompt')).toHaveLength(2)
+  })
+})
+
 describe('daemon end to end: upgrades', () => {
   // From the owner's run: a board the first version registered `agentd-run@1` on refused the
   // changed definition under the same version, and start failed. Now the change is @2, and a

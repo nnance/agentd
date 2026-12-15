@@ -24,6 +24,28 @@ afterEach(async () => backend.close())
 const authors = async () => (await team.thread(root)).replies.map((m) => m.by.actor)
 
 describe('board tool', () => {
+  // The daemon keeps BOARD_* and VERCEL_* (it talks to the board with them); vb() on a handle must
+  // not let any of them pick another board, team or profile (0.81: an in-process handle is used as
+  // it is; `BOARD_PROFILE` is read only without one).
+  it('board variables in the daemon\'s environment do not retarget the tool', async () => {
+    const keys = ['BOARD_URL', 'BOARD_NAME', 'BOARD_PROFILE', 'VERCEL_ORG_ID'] as const
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]))
+    Object.assign(process.env, { BOARD_URL: 'http://127.0.0.1:9/api/board', BOARD_NAME: 'elsewhere', BOARD_PROFILE: 'owner', VERCEL_ORG_ID: 'team_other' })
+    try {
+      const r = await tool().call(['reply', root, 'still here'])
+      expect(r.isError).toBe(false)
+      expect(await authors()).toEqual([AGENT])
+      const read = await tool().call(['read', root])
+      expect(read.isError).toBe(false)
+      expect(read.text).toContain('still here')
+    } finally {
+      for (const k of keys) {
+        if (saved[k] === undefined) delete process.env[k]
+        else process.env[k] = saved[k]
+      }
+    }
+  })
+
   it('rejects --as and --as= and posts nothing as anyone else', async () => {
     const t = tool()
     for (const args of [
