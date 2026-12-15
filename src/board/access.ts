@@ -230,3 +230,30 @@ async function firstChannel(team: Board, agent: string): Promise<string | undefi
   }
   return undefined
 }
+
+/** What an actor ID starts with on each kind of board (0.81: `board:client…` on `local()`, `local:user:…` on `vb serve`, `vercel:…` on Vercel). */
+const ACTOR_PREFIX: Record<BoardConfig['kind'], string> = { dir: 'board:', url: 'local:', hosted: 'vercel:' }
+
+export type OwnerCheck = { state: 'default' | 'same' } | { state: 'different'; warning: string }
+
+/**
+ * Checks `owner.actor` against the board. Not an actor ID of this board's form (a bare name such as
+ * `nick`): a `BoardAccessError`, since it would match nobody and every message would be refused.
+ * Well-formed but not the daemon's own person on a hosted or `vb serve` board: a warning (a daemon
+ * running under a service identity for someone else is legitimate, but usually it is a mistake).
+ */
+export function checkOwner(owner: string | undefined, me: BoardIdentity, kind: BoardConfig['kind']): OwnerCheck {
+  if (owner === undefined) return { state: 'default' }
+  const prefix = ACTOR_PREFIX[kind]
+  if (!owner.includes(':') || !owner.startsWith(prefix))
+    throw new BoardAccessError(
+      `owner.actor is "${owner}", which is not an actor ID on this board (they look like ${me.principal}); agentd compares it exactly, so no message would be taken for the owner's`,
+      `Remove owner.actor from the config to default to the person agentd signs in as (${me.principal}), or set the full actor ID (for you: ${me.principal}).`,
+    )
+  const principal = owner.includes('+') ? owner.slice(0, owner.indexOf('+')) : owner
+  if (kind === 'dir' || principal === me.principal) return { state: 'same' }
+  return {
+    state: 'different',
+    warning: `owner.actor (${owner}) is not the person agentd signs in as (${me.principal}): only ${owner}'s messages count as the owner's. If you are the owner, remove owner.actor.`,
+  }
+}

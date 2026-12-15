@@ -151,6 +151,30 @@ describe('trust: who starts runs', () => {
   })
 })
 
+describe('owner.actor', () => {
+  it('a bare name is refused at startup and by doctor, naming the signed-in principal', async () => {
+    const { dir, team, start } = sharedBoard()
+    await expect(start({ config: { owner: 'nick' } })).rejects.toThrow(/owner.actor is "nick", which is not an actor ID on this board/)
+    const lines: string[] = []
+    expect(await doctor(parseConfig(testConfig(dir, { owner: 'nick' })), { board: { team, close: async () => {} }, out: (l) => lines.push(l) })).toBe(1)
+    expect(lines.join('\n')).toContain('fix: Remove owner.actor from the config to default to the person agentd signs in as (board:client)')
+  })
+
+  it('an owner-only agent refusing verified people says both IDs, warning once per person', async () => {
+    const { team, start, logs } = sharedBoard()
+    await start({ config: { agent: { respondTo: 'owner' } } })
+    const someone = 'board:client:nick'
+    await importSlack(team, 'board-sync', { user: 'U7', person: someone, text: 'it is me', slackThread: '20' })
+    const warnMsg = (l: Record<string, unknown>) => String(l.msg).startsWith('no run: no message from anyone this agent acts for: verified people who are not the configured owner')
+    await waitFor(() => logs.some(warnMsg), 'warn')
+    expect(logs.find(warnMsg)).toMatchObject({ level: 'warn', owner: LOCAL_OWNER, persons: [someone] })
+    await importSlack(team, 'board-sync', { user: 'U7', person: someone, text: 'again', slackThread: '21' })
+    await waitFor(() => logs.some((l) => l.msg === 'no run: no message from anyone this agent acts for' && l.level === 'info'), 'info the second time')
+    expect(logs.filter(warnMsg)).toHaveLength(1)
+    expect(logs.find((l) => l.msg === 'no run: no message from anyone this agent acts for')).toMatchObject({ owner: LOCAL_OWNER, persons: [someone] })
+  })
+})
+
 describe('respondWhen: mention', () => {
   it('runs only when addressed, or in a thread it replied in', async () => {
     const { dir, team, owner, start, logs } = sharedBoard()

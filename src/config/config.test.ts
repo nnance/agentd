@@ -8,7 +8,7 @@ import { ConfigError, agentSettings, defineConfig, loadConfig, parseConfig } fro
 const valid = () =>
   defineConfig({
     board: { name: 'home', dir: '.board' },
-    owner: { actor: 'nick', timezone: 'America/Chicago' },
+    owner: { actor: 'vercel:user:u_nick', timezone: 'America/Chicago' },
     harnesses: { 'claude-code': { command: 'claude-agent-acp' } },
     defaults: { harness: 'claude-code', limits: { runMinutes: 10, sendsPerRun: 3 } },
     agents: { assistant: { instructions: 'Be useful.' } },
@@ -65,7 +65,7 @@ describe('config', () => {
   it('names the path of each problem', () => {
     const msg = errorOf({
       ...valid(),
-      owner: { actor: 'nick', timezone: 'Mars/Olympus' },
+      owner: { actor: 'vercel:user:u_nick', timezone: 'Mars/Olympus' },
       defaults: { harness: 'claude-code', limits: { runMinutes: 0, sendsPerRun: 1.5 } },
       agents: { 'Bad Name': { instructions: 'x' } },
     })

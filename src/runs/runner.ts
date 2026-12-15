@@ -64,6 +64,8 @@ const EARLY_STOPS = new Set<string>(['refusal', 'max_tokens', 'max_turn_requests
 
 export class Runner {
   private readonly o: RunnerOptions
+  /** People refused as not the owner since start: the first time each is a warning. */
+  private readonly refusedPersons = new Set<string>()
 
   constructor(options: RunnerOptions) {
     this.o = options
@@ -87,10 +89,20 @@ export class Runner {
     if (!decision.run) {
       await profile.handle.inbox.mark(item.last.id)
       // Who, never what: classes and reasons only.
-      this.o.log.info(decision.reason === 'untrusted' ? 'no run: no message from anyone this agent acts for' : 'no run: the agent was not addressed', {
+      const fields: Record<string, unknown> = {
         thread: batch.thread,
         authors: decision.items.map((i) => `${i.author.class}${i.trusted ? '' : ' (untrusted)'}: ${i.author.why}`),
-      })
+      }
+      // Only verified people other than the owner, to an owner-only agent: often the owner under
+      // another ID (a wrong `owner.actor`). Say both IDs (not secret), and warn once per person.
+      const persons = decision.items.every((i) => i.author.class === 'teammate') && this.o.gate.policy.respondTo === 'owner' ? [...new Set(decision.items.map((i) => i.author.person!))] : []
+      if (persons.length) Object.assign(fields, { owner: this.o.gate.trust.owner, persons })
+      const fresh = persons.filter((p) => !this.refusedPersons.has(p))
+      for (const p of fresh) this.refusedPersons.add(p)
+      const msg = decision.reason === 'untrusted' ? 'no run: no message from anyone this agent acts for' : 'no run: the agent was not addressed'
+      if (decision.reason === 'untrusted' && fresh.length)
+        this.o.log.warn(`${msg}: verified people who are not the configured owner (if one of them is you, owner.actor is wrong: remove it or set it to your ID)`, fields)
+      else this.o.log.info(msg, fields)
       return { status: 'ignored', reason: decision.reason }
     }
     // The key is the batch's: a run repeated after a crash or an outage with the same batch gets

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { BoardError, HttpError, type Board, type GrantView } from '@vercel/board'
 import { parseConfig } from '../config/index.ts'
-import { accessError, accessProblem, BoardAccessError, credentialSource, ensurePrivate, isCursorGone, retryDelayMs, type BoardIdentity } from './access.ts'
+import { accessError, accessProblem, BoardAccessError, checkOwner, credentialSource, ensurePrivate, isCursorGone, retryDelayMs, type BoardIdentity } from './access.ts'
 
 const base = {
   owner: { actor: 'o', timezone: 'UTC' },
@@ -140,5 +140,34 @@ describe('ensurePrivate', () => {
     const c = await refusal(ensurePrivate(fakeTeam({ create: new BoardError('forbidden', 'Only team owners can close a channel to everyone.', 403) }).team, 'assistant', me, 'vercel board'))
     expect(c.name).toBe('BoardAccessError')
     expect(c.message).toMatch(/couldn't make assistant private: Only team owners/)
+  })
+})
+
+describe('checkOwner', () => {
+  const me = (principal: string): BoardIdentity => ({ actor: principal, principal, kind: 'person', url: undefined, team: undefined, name: undefined })
+  const hosted = me('vercel:user:u_owner')
+
+  it('a bare name is refused, with the signed-in person as the fix', () => {
+    for (const [owner, kind, who] of [['nick', 'hosted', hosted], ['nick', 'url', me('local:user:root')], ['nick', 'dir', me('board:client')], ['local:user:root', 'hosted', hosted]] as const) {
+      let err: unknown
+      try {
+        checkOwner(owner, who, kind)
+      } catch (e) {
+        err = e
+      }
+      expect(err).toBeInstanceOf(BoardAccessError)
+      expect((err as Error).message).toContain(`owner.actor is "${owner}", which is not an actor ID on this board`)
+      expect((err as BoardAccessError).fix).toContain(`Remove owner.actor from the config to default to the person agentd signs in as (${who.principal})`)
+    }
+  })
+
+  it('a well-formed ID that is not the signed-in person: a warning; the same person or none: fine', () => {
+    expect(checkOwner(undefined, hosted, 'hosted')).toEqual({ state: 'default' })
+    expect(checkOwner('vercel:user:u_owner', hosted, 'hosted')).toEqual({ state: 'same' })
+    expect(checkOwner('vercel:user:u_owner+me', hosted, 'hosted')).toEqual({ state: 'same' })
+    const c = checkOwner('vercel:user:u_other', hosted, 'hosted')
+    expect(c.state).toBe('different')
+    expect(c.state === 'different' && c.warning).toMatch(/owner.actor \(vercel:user:u_other\) is not the person agentd signs in as \(vercel:user:u_owner\).*remove owner.actor/)
+    expect(checkOwner('board:client:owner', me('board:client'), 'dir')).toEqual({ state: 'same' })
   })
 })

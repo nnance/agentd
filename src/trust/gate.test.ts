@@ -22,7 +22,7 @@ function m(actor: string, text: string, author: Partial<NonNullable<MessageView[
     author: { handle: 'h', name: 'n', avatar: null, kind: 'person', ...author },
   } as MessageView
 }
-const slack = (u: string, text: string, person?: string) => m(`${BOARD_MIRROR_PRINCIPAL}+slack-T1:user:${u}`, text, { kind: 'external', platform: 'slack', ...(person ? { person } : {}) })
+const slack = (u: string, text: string, person?: string) => m(`${BOARD_MIRROR_PRINCIPAL}+slack-T1:user:${u}`, text, { kind: 'external', platform: 'slack', verified: true, ...(person ? { person } : {}) })
 const batchOf = (all: MessageView[], from: number) => ({ thread: all[0]!.id, channel: 'assistant/chat', items: all.slice(from).filter((x) => x.by.actor !== AGENT).map((x) => x.id), last: all.at(-1)!.id })
 const threadOf = (all: MessageView[]) => ({ message: all[0]!, replies: all.slice(1) })
 

@@ -72,6 +72,11 @@ export function classify(m: Pick<MessageView, 'by' | 'author'>, ctx: TrustContex
   if (principal === (ctx.mirrorPrincipal ?? BOARD_MIRROR_PRINCIPAL)) {
     const person = typeof a?.person === 'string' && a.person ? a.person : undefined
     if (!person) return { class: 'unverified', actor, via: 'slack', unlinkedSlack: true, why: 'Slack user without a linked Vercel account' }
+    // `ActorView.verified` (routes 2487): the board checked who the writer is rather than taking
+    // their name from what they sent ("everyone on Vercel's board"). Seen `true` on the owner's
+    // first mirrored message; without it, `person` is not believed. Board's mirror runs only on
+    // Vercel's board; a local board (tests' stand-in mirror) doesn't verify imported users.
+    if (ctx.boardKind === 'hosted' && a?.verified !== true) return { class: 'unverified', actor, via: 'slack', why: 'mirrored author the board has not verified' }
     if (person === ctx.owner || person === ownerPrincipal) return { class: 'owner', actor, person, via: 'slack', why: 'owner, from Slack (linked)' }
     return { class: 'teammate', actor, person, via: 'slack', why: 'team member, from Slack (linked)' }
   }

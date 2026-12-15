@@ -1,6 +1,6 @@
 // The daemon: one board, one toolkit server, and one supervised inbox worker per agent.
 import type { Board } from '@vercel/board'
-import { accessError, credentialSource, ensurePrivate, ensureTeamVisible, identify, retryDelayMs, type BoardIdentity } from './board/access.ts'
+import { accessError, checkOwner, credentialSource, ensurePrivate, ensureTeamVisible, identify, retryDelayMs, type BoardIdentity } from './board/access.ts'
 import { openBoard, prepareAgent, registerSchemas, type AgentProfile, type OpenBoard } from './board/gateway.ts'
 import { agentSettings, type AgentdConfig, type AgentSettings } from './config/index.ts'
 import { describeCategory } from './harness/errors.ts'
@@ -96,7 +96,9 @@ export class Daemon {
       log.warn('the board knows the daemon as a deployment, not a person: private channels and `vercel board` reads may not work', { as: identity.kind })
     await this.boardCall(() => registerSchemas(team))
     const cli = config.board.kind === 'hosted' ? 'vercel board' : 'npx vb'
-    log.info('owner', { owner: this.owner() })
+    const ownerCheck = checkOwner(config.owner.actor, identity, config.board.kind)
+    if (ownerCheck.state === 'different') log.warn(ownerCheck.warning, { owner: config.owner.actor, signedInAs: identity.principal })
+    log.info('owner', { owner: this.owner(), from: config.owner.actor ? 'owner.actor' : 'the person agentd signs in as' })
     for (const name of Object.keys(config.agents)) {
       const s = agentSettings(config, name)
       if (s.visibility === 'private') {

@@ -1,7 +1,7 @@
 // `agentd doctor`: what the owner runs when an agent (or Slack) doesn't answer. Reads only: it
 // writes nothing to the board and sends no prompt to the harness (a login check only).
 import type { GrantView } from '@vercel/board'
-import { accessError, findLock, identify, type BoardIdentity } from './board/access.ts'
+import { BoardAccessError, accessError, checkOwner, findLock, identify, type BoardIdentity } from './board/access.ts'
 import { channelsOf, openBoard, type OpenBoard } from './board/gateway.ts'
 import { agentSettings, type AgentdConfig } from './config/index.ts'
 import { createDriver } from './harness/index.ts'
@@ -43,6 +43,13 @@ export async function doctor(config: AgentdConfig, o: DoctorOptions = {}): Promi
     out(`  you are ${me.actor} (${me.kind})${me.team ? ` on team ${me.team}` : ''}`)
     const owner = config.owner.actor ?? me.principal
     out(`  owner: ${owner}${config.owner.actor ? ' (owner.actor)' : ' (the person agentd signs in as)'}`)
+    try {
+      const c = checkOwner(config.owner.actor, me, config.board.kind)
+      if (c.state === 'different') out(`  WARNING: ${c.warning}`)
+    } catch (e) {
+      problem(undefined, e instanceof Error ? e.message : String(e))
+      if (e instanceof BoardAccessError) out(`  fix: ${e.fix}`)
+    }
     if (config.board.kind === 'hosted' && me.kind !== 'person') problem(undefined, 'the board knows agentd as a deployment, not a person: private channels and Slack account links need `vercel login` as you')
 
     let grants: GrantView[] | undefined

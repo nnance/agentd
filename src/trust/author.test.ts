@@ -16,7 +16,7 @@ const msg = (actor: string, author: Partial<NonNullable<MessageView['author']>> 
   return { by: { actor, principal, profile }, author: author === null ? null : ({ handle: 'h', name: 'n', avatar: null, kind: 'person', ...author } as NonNullable<MessageView['author']>) }
 }
 const mirror = (user: string, person?: string): M =>
-  msg(`${BOARD_MIRROR_PRINCIPAL}+slack-T0ACME:user:${user}`, { kind: 'external', platform: 'slack', handle: `slack/${user}`, ...(person ? { person } : {}) })
+  msg(`${BOARD_MIRROR_PRINCIPAL}+slack-T0ACME:user:${user}`, { kind: 'external', platform: 'slack', handle: `slack/${user}`, verified: true, via: { name: 'board-sync', environment: 'production' }, ...(person ? { person } : {}) })
 
 // [case, message, expected class, trusted under owner / team / anyone]
 const matrix: [string, M, string, [boolean, boolean, boolean]][] = [
@@ -36,6 +36,7 @@ const matrix: [string, M, string, [boolean, boolean, boolean]][] = [
   ['spoof: a deployment with person on its author and no profile', msg('vercel:project:prj_1:production', { kind: 'deployment', person: OWNER }), 'unverified', [false, false, true]],
   ['spoof: a team member named and handled like the owner', msg(BOB, { kind: 'person', name: 'Owner', handle: 'owner' }), 'teammate', [false, true, true]],
   ['a profile with no actor view', msg(`${BOB}+x`, null), 'unverified', [false, false, true]],
+  ['Board\'s mirror, but the board has not verified the author', { ...mirror('U5', OWNER), author: { ...mirror('U5', OWNER).author!, verified: undefined } } as M, 'unverified', [false, false, true]],
 ]
 
 describe('author verification', () => {
