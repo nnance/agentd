@@ -9,6 +9,31 @@ describe('harnessEnv', () => {
   })
 })
 
+describe('harnessEnv: hosted board credentials', () => {
+  it('strips every BOARD_* and VERCEL_* variable (credentials, team, board), and VERCEL itself', () => {
+    const env = harnessEnv({
+      PATH: '/bin',
+      VERCEL: '1',
+      VERCEL_AUTH_TOKEN: 'a',
+      VERCEL_ORG_ID: 'team_x',
+      VERCEL_PROJECT_ID: 'prj_x',
+      VERCEL_AUTOMATION_BYPASS_SECRET: 's',
+      BOARD_AVATAR: 'x',
+      BOARD_ANYTHING: 'y',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: 't',
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'u',
+      VERCELLIKE: 'kept',
+    })
+    expect(env).toEqual({ PATH: '/bin', VERCELLIKE: 'kept' })
+  })
+
+  it('the daemon keeps them: only the child env is stripped', () => {
+    const daemonEnv = { PATH: '/bin', BOARD_TOKEN: 'b', VERCEL_ORG_ID: 'team_x' }
+    harnessEnv(daemonEnv)
+    expect(daemonEnv).toEqual({ PATH: '/bin', BOARD_TOKEN: 'b', VERCEL_ORG_ID: 'team_x' })
+  })
+})
+
 describe('harnessEnv: nesting and extras', () => {
   it('strips Claude Code nesting variables, then applies the configured env on top', () => {
     const env = harnessEnv(

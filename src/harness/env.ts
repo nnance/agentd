@@ -13,13 +13,20 @@ export const STRIPPED_ENV = [
   'BOARD_URL',
   'BOARD_PROFILE',
   'BOARD_NAME',
+  // `VERCEL=1` makes the board SDK act as a deployment.
+  'VERCEL',
   // Set by a Claude Code that started agentd (from its own terminal, say): the harness would
   // take itself for a nested session.
   'CLAUDECODE',
 ] as const
 
-/** Prefixes removed too: Claude Code's own session variables (`CLAUDE_CODE_ENTRYPOINT`, …). */
-export const STRIPPED_PREFIXES = ['CLAUDE_CODE_'] as const
+/**
+ * Prefixes removed too: Claude Code's own session variables (`CLAUDE_CODE_ENTRYPOINT`, …), and
+ * everything the board SDK or the Vercel CLI reads to pick a credential, a team or a board
+ * (`BOARD_*`, `VERCEL_*`: `VERCEL_AUTH_TOKEN`, `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`, …; a GitHub
+ * Actions job's OIDC request). The daemon itself keeps them: it is what talks to the board.
+ */
+export const STRIPPED_PREFIXES = ['CLAUDE_CODE_', 'BOARD_', 'VERCEL_', 'ACTIONS_ID_TOKEN_REQUEST_'] as const
 
 /**
  * Kept despite the prefix: set by the owner on purpose, not by a parent session. The login token
