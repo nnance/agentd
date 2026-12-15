@@ -3,13 +3,44 @@
 import { block, type Board, type MessageView } from '@vercel/board'
 import { isOutage } from '../harness/errors.ts'
 
-export const RUN_SCHEMA = 'agentd-run@1'
 export type RunStatus = 'running' | 'sent' | 'silent' | 'failed' | 'interrupted'
 const statuses: RunStatus[] = ['running', 'sent', 'silent', 'failed', 'interrupted']
 
-export const runSchemaDefinition = {
-  name: 'agentd-run',
+/**
+ * The run block's schema. A board keeps every version it was given for good (on a hosted board,
+ * team-wide), and refuses the same version with another definition. So a definition never
+ * changes: a change is a new version, added to `RUN_SCHEMA_VERSIONS`, and the old ones stay
+ * here as they were. `schema-versions.test.ts` holds each version's fingerprint and fails when a
+ * definition changes under its version. Records are read by the schema's name, whatever version
+ * wrote them.
+ */
+export const RUN_SCHEMA_NAME = 'agentd-run'
+
+const runSchemaV1 = {
+  name: RUN_SCHEMA_NAME,
   version: 1,
+  description: 'An agentd run: one harness turn on a batch of inbox items in one thread',
+  schema: {
+    type: 'object',
+    required: ['run', 'agent', 'thread', 'status'],
+    properties: {
+      run: { type: 'string' },
+      agent: { type: 'string' },
+      thread: { type: 'string' },
+      status: { enum: statuses },
+      items: { type: 'array', items: { type: 'string' } },
+      session: { type: 'string' },
+      sends: { type: 'integer' },
+      stopReason: { type: 'string' },
+      error: { type: 'string' },
+    },
+  },
+}
+
+/** v2 adds `reason` (why a run failed or was silent). */
+const runSchemaV2 = {
+  name: RUN_SCHEMA_NAME,
+  version: 2,
   description: 'An agentd run: one harness turn on a batch of inbox items in one thread',
   schema: {
     type: 'object',
@@ -28,6 +59,13 @@ export const runSchemaDefinition = {
     },
   },
 }
+
+/** Every version agentd has ever registered, oldest first. Never edit one; add a version. */
+export const RUN_SCHEMA_VERSIONS = [runSchemaV1, runSchemaV2] as const
+
+/** The version agentd registers and writes now: the last one. */
+export const runSchemaDefinition = RUN_SCHEMA_VERSIONS[RUN_SCHEMA_VERSIONS.length - 1]!
+export const RUN_SCHEMA = `${runSchemaDefinition.name}@${runSchemaDefinition.version}`
 
 export const LABEL = {
   thread: 'agentd.thread',
@@ -83,7 +121,8 @@ function toRecord(m: MessageView): RunRecord | null {
   const thread = l[LABEL.thread]
   const status = l[LABEL.status] as RunStatus | undefined
   if (!key || !thread || !status || !statuses.includes(status)) return null
-  const data = m.blocks.find((b) => b.schema === 'agentd-run')?.data
+  // Any version's block: records written before an upgrade are read the same way.
+  const data = m.blocks.find((b) => b.schema === RUN_SCHEMA_NAME)?.data
   const items = Array.isArray(data?.items) ? data.items.filter((i): i is string => typeof i === 'string') : []
   return { id: m.id, key, thread, status, session: l[LABEL.session] || undefined, items, reason: l[LABEL.reason] || undefined, createdAt: m.createdAt }
 }

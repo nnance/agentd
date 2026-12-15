@@ -2,13 +2,13 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { board, type Board } from '@vercel/board'
+import { block, board, type Board } from '@vercel/board'
 import { local } from '@vercel/board/backend-local'
 import { parseConfig } from '../src/config/index.ts'
 import { Daemon, type DaemonOptions } from '../src/daemon.ts'
 import { AcpDriver } from '../src/harness/acp.ts'
 import type { HarnessDriver } from '../src/harness/types.ts'
-import { RunRecords } from '../src/runs/records.ts'
+import { RUN_SCHEMA_VERSIONS, RunRecords } from '../src/runs/records.ts'
 import { prepareAgent, registerSchemas } from '../src/board/gateway.ts'
 import { runKey } from '../src/ingest/batch.ts'
 import { createLogger, silentLogger } from '../src/log.ts'
@@ -526,6 +526,29 @@ describe('daemon end to end: code review', () => {
     expect((await runRecords(team, 'assistant')).some((l) => l['agentd.status'] === 'interrupted')).toBe(false)
   })
 }, 90_000)
+
+describe('daemon end to end: upgrades', () => {
+  // From the owner's run: a board the first version registered `agentd-run@1` on refused the
+  // changed definition under the same version, and start failed. Now the change is @2, and a
+  // record an older version wrote (an @1 block) is still read: its run repeats after the upgrade.
+  it('starts on a board with agentd-run@1 registered, and repeats a run an @1 record left running', async () => {
+    const { team, owner, start } = sharedBoard()
+    await team.createSchema(RUN_SCHEMA_VERSIONS[0])
+    await prepareAgent(team, 'assistant')
+    const root = await owner.post('assistant/chat', 'before the upgrade')
+    const old = await team.as('assistant').post('assistant/runs', {
+      id: 'run-old',
+      noSync: true,
+      text: `run old: running\n\n${block('agentd-run@1', { run: 'old', agent: 'assistant', thread: root.id, status: 'running', items: [root.id] })}`,
+      labels: { 'agentd.run': 'old', 'agentd.thread': root.id, 'agentd.status': 'running' },
+    })
+    expect(old.blocks.map((b) => `${b.schema}@${b.version}`)).toEqual(['agentd-run@1'])
+    await team.as('assistant').inbox.mark(root.id, { unread: false })
+    await start()
+    expect((await team.schemas()).filter((s) => s.name === 'agentd-run').map((s) => s.version).sort()).toEqual([1, 2])
+    await waitFor(async () => (await repliesBy(team, root.id, AGENT)).length === 1, 'the interrupted @1 run repeats')
+  })
+})
 
 function failFileOf(dir: string): string {
   return join(dir, 'fail-now')

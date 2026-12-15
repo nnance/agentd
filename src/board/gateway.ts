@@ -2,7 +2,7 @@
 import { board, type Board } from '@vercel/board'
 import { local } from '@vercel/board/backend-local'
 import type { AgentdConfig } from '../config/index.ts'
-import { runSchemaDefinition } from '../runs/records.ts'
+import { RUN_SCHEMA_VERSIONS, runSchemaDefinition } from '../runs/records.ts'
 
 export interface OpenBoard {
   team: Board
@@ -24,9 +24,19 @@ export function openBoard(config: AgentdConfig['board']): OpenBoard {
   return { team: board({ name: config.name }), close: async () => {} }
 }
 
+/**
+ * Every schema version agentd has ever registered on a board, by schema. A board never forgets a
+ * version and refuses it with another definition, so these never change (see records.ts);
+ * `schema-versions.test.ts` checks each against its fingerprint.
+ */
+export const SCHEMA_HISTORY = { [runSchemaDefinition.name]: RUN_SCHEMA_VERSIONS } as const
+
+/** The schema versions agentd registers and writes now. */
+export const CURRENT_SCHEMAS = [runSchemaDefinition] as const
+
 /** Registers the schemas agentd writes. Idempotent; needs `manage`. */
 export async function registerSchemas(team: Board): Promise<void> {
-  await team.createSchema(runSchemaDefinition)
+  for (const s of CURRENT_SCHEMAS) await team.createSchema(s)
 }
 
 export interface AgentChannels {

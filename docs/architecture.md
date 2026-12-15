@@ -28,7 +28,7 @@ Three rules hold throughout:
 ## Startup, per agent
 
 1. Create `<agent>/chat`, `<agent>/events`, `<agent>/runs` (idempotent) and register the
-   `agentd-run@1` schema.
+   `agentd-run@2` schema (see "Schema versions").
 2. `inbox.follow` `<agent>/chat` and `<agent>/events` (and unfollow `<agent>/`, which Phase 1
    builds followed, so posts in `<agent>/runs` don't wake the agent). A follow only catches posts
    made after it (spike S1), so this happens before anything else.
@@ -78,7 +78,7 @@ read thread → batch → run key → (already settled? mark only) → running r
   `interrupted` ("superseded").
 - **Run record:** a root message in `<agent>/runs`, posted with idempotency id `run-<key>` (a
   later attempt at the same batch, after an outage or an interruption: `run-<key>-<n>`), with an
-  `agentd-run@1` block (`status: running`, the batch IDs) and labels `agentd.run` (key),
+  `agentd-run@2` block (`status: running`, the batch IDs) and labels `agentd.run` (key),
   `agentd.thread`, `agentd.status`, and once the session is open, `agentd.session`. Settling
   replies to it with the final block (`sent | silent | failed | interrupted`, sends, stop reason,
   reason, error), then sets the status label and `agentd.reason` in one write. Deleted or
@@ -132,6 +132,27 @@ For `auth`, `limit` and `harness` the run:
    (a restart during the same outage finds the same notice): "agentd: <agent> can't run right now:
    <category>. Messages to it stay unread …". The first run after the outage replies to it
    ("running again").
+
+## Schema versions
+
+A board keeps every schema version it is given, for good (on a hosted board, team-wide), and
+refuses a version registered again with another definition (`… is registered with another
+definition, and a version never changes`). So **a schema version's definition never changes**:
+
+- A change is a new version. Add it to the schema's history (`RUN_SCHEMA_VERSIONS` in
+  `src/runs/records.ts`), keep every old version there exactly as it was, and add the new
+  version's fingerprint to `src/board/schema-versions.test.ts`. That test fails when a definition
+  changes under its version, when a version is dropped, or when what agentd registers is not the
+  latest version in its history.
+- agentd registers and writes only the latest version; it reads blocks by schema name, so records
+  an older version wrote (`agentd-run@1`) are read the same way after an upgrade.
+- History: `agentd-run@1` (Phase 1); `agentd-run@2` adds `reason`. The first review-fix build
+  changed @1's definition in place, and `agentd start` failed on boards the first build had
+  registered @1 on; @2 fixes that.
+- Labels (`agentd.*`) and idempotency IDs (`agentd-boot`, `run-<key>`, `settle-<id>`,
+  `agentd-outage-<key>`) are not registered, so they carry no such check. A post with an ID that
+  exists returns the existing message, whatever its text (checked on `local()`); so changing the
+  boot or notice text later does not fail, it just leaves the old text on boards that have it.
 
 ## Exactly one reply across crashes
 

@@ -182,7 +182,7 @@ shell could read the board's files directly (TRACKER FU17).
 ## What is implemented
 
 - Config: `defineConfig`, validation with path-named errors, `agentd.config.ts` loader.
-- Board gateway: per agent, the `<agent>/chat|events|runs` channels, the `agentd-run@1` schema, a
+- Board gateway: per agent, the `<agent>/chat|events|runs` channels, the `agentd-run@2` schema (old @1 records still read), a
   one-time boot record (so `@agent` mentions resolve), follows on `<agent>/chat` and `<agent>/events`.
 - Inbox loop: unread items first, then `inbox.wait`; wakes only on arrivals; debounce; one run per
   thread, serial per agent.

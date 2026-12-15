@@ -35,7 +35,7 @@ Done when: a post in a channel gets a reply in its thread; killing the daemon mi
 | --- | --- | --- | --- |
 | P1 | Project scaffold (TypeScript, tests, lint, CI) | done | TypeScript 7 strict ESM, vitest, `build`/`typecheck`/`test`; spikes in `spikes/`. CI workflow added in Phase 1 (unverified: can't run Actions from the build container); no linter yet (FU6) |
 | P2 | Config loader (`agentd.config.ts`, `defineConfig`) | done | `src/config`: zod schema, path-named errors, `.ts` config loaded by Node type stripping; `board.dir` or `board.url` |
-| P3 | Board gateway (profiles, channels, schemas) | done | `src/board/gateway.ts`: channels, `agentd-run@1`, one-time boot record (`id: agentd-boot`), follow `<agent>/chat` and `<agent>/events` (was `<agent>/`, FU22), narrowed tool handle |
+| P3 | Board gateway (profiles, channels, schemas) | done | `src/board/gateway.ts`: channels, `agentd-run@2` (FU34), one-time boot record (`id: agentd-boot`), follow `<agent>/chat` and `<agent>/events` (was `<agent>/`, FU22), narrowed tool handle |
 | P4 | Inbox loop: wake, batch with debounce, acknowledge, settle | done | `src/ingest`: list unread then `inbox.wait`; `arrived`/`woke` only; debounce; list is the truth, events are wake-ups; `typing` as the acknowledgement |
 | P5 | ACP `HarnessDriver` for Claude Code: new and resume | done | `src/harness`: generic `AcpDriver` (resume → load → new, system prompt append, allow-all, env stripping, kill on close) + `claude-code` driver. Real adapter exercised up to `initialize` only (by hand); everything else against the mock |
 | P6 | Mock ACP agent for tests | done | `test/mock-agent.ts`: modes reply, silent, hang, reply-then-hang, impersonate, spam, slow, dash, refusal, max_tokens, no-mcp, no-tool, crash; `--fail auth\|quota\|<errorKind>\|crash` with a switch file; modes and `set_mode` (`--no-bypass`); `auth/status` (`--auth`); tool_call / plan / usage / mode updates and an ExitPlanMode-style option list on every prompt; calls the `board` tool over MCP; JSON-lines log for assertions |
@@ -84,6 +84,7 @@ Found during the build. Add a row; do not fix out of scope.
 | FU31 | code review | Not exercised against the real adapter (no prompts allowed in the build container): `session/set_mode` to `bypassPermissions`, `_meta.claudeCode.options.settingSources`, the error shapes for auth/limit, `auth/status` answers, `--cli auth status`. All from the 0.117 source; check on the first real run | todo |
 | FU32 | code review | The model can pass `--file`/`--attach` to `post`/`reply`; `vb()` runs in the daemon and reads the file. No new access (the harness reads files itself, no sandbox) but file contents can reach the board | todo |
 | FU33 | code review | An outage holds the agent's whole worker: other threads of the same agent wait too (by design: the harness is the shared resource); a long outage also delays timers once Phase 2 adds them | todo |
+| FU34 | owner's first run | `agentd start` failed on a board the first build had used: `agentd-run@1 is registered with another definition` (the review fixes added `reason` to @1 in place). Fixed: @2 for the current definition, @1 kept as it was and still read; `src/board/schema-versions.test.ts` fingerprints every version so a definition can't change under its version again (architecture.md, "Schema versions") | done |
 
 ## Future features
 
