@@ -2,7 +2,8 @@
 // The test and the daemon open the same local() board folder (SQLite); a post from this process
 // reaches the daemon's inbox.wait within a few seconds (checked in Phase 1).
 import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -185,7 +186,7 @@ describe('daemon as a child process', () => {
     try {
       const path = join(dir, 'agentd.config.ts')
       writeFileSync(path, `export default ${JSON.stringify(testConfig(dir, { board: { name: 'test', url: vb.url } }), null, 2)}\n`)
-      const d = await startDaemon(path, { HOME: vb.home, BOARD_URL: undefined, BOARD_TOKEN: undefined })
+      const d = await startDaemon(path, vb.env)
       const team = vb.client()
       // The owner posts as themselves, no profile: on a hosted board that is the same person the
       // daemon's credentials are (`vercel board post`), and the agent must still take it as theirs.
@@ -216,7 +217,7 @@ describe('daemon as a child process', () => {
     try {
       const path = join(dir, 'agentd.config.ts')
       writeFileSync(path, `export default ${JSON.stringify(testConfig(dir, { board: { name: 'test', url: vb.url, private: true } }), null, 2)}\n`)
-      const env = { HOME: vb.home, BOARD_URL: undefined, BOARD_TOKEN: undefined }
+      const env = vb.env
       const d1 = await startDaemon(path, env)
       expect(d1.stderr()).toContain('"msg":"made the agent\'s channels private"')
       const team = vb.client()
@@ -265,6 +266,7 @@ describe('daemon as a child process', () => {
     writeFileSync(path, `export default ${JSON.stringify(testConfig(dir, { board: { name: 'agents' } }), null, 2)}\n`)
     const r = await runToExit(path, {
       HOME: home,
+      XDG_CONFIG_HOME: join(home, '.config'),
       XDG_DATA_HOME: join(home, '.local', 'share'),
       BOARD_URL: 'http://127.0.0.1:9/api/board', // stale: hosted mode must not use it
       BOARD_TOKEN: undefined,
@@ -286,27 +288,46 @@ describe('daemon as a child process', () => {
   }, 60_000)
 })
 
-/** A `vb serve` of the test's own, with its token in a HOME of its own; `client()` is this process's handle on it. */
+/**
+ * A `vb serve` of the test's own, with its token in a config dir of its own; `client()` is this
+ * process's handle on it, and `env` is what a daemon child needs to find the same token.
+ *
+ * 0.81 keeps the token at `$XDG_CONFIG_HOME/board/local/<sha256(url)[0:32]>.json`, falling back to
+ * `~/.config` (`localTokenFile` in dist/server-*.mjs; the same on macOS). GitHub's Linux runners
+ * set XDG_CONFIG_HOME, so a HOME of our own is not enough: set both, for serve and the daemon.
+ */
 async function vbServe(dir: string) {
   const home = join(dir, 'home')
   mkdirSync(home)
+  const configHome = join(home, '.config')
   const port = await freePort()
+  const ownEnv = { HOME: home, XDG_CONFIG_HOME: configHome }
   const serve = spawn(process.execPath, [VB, 'serve', '--dir', join(dir, 'served'), '--port', String(port), '--no-inspect', '--no-open'], {
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, HOME: home },
+    env: { ...process.env, ...ownEnv },
   })
   children.push(serve)
+  let output = ''
+  serve.stdout!.on('data', (d: Buffer) => (output += d.toString()))
+  serve.stderr!.on('data', (d: Buffer) => (output += d.toString()))
   const url = `http://127.0.0.1:${port}/api/board`
+  const tokenFile = join(configHome, 'board', 'local', `${createHash('sha256').update(url).digest('hex').slice(0, 32)}.json`)
   const saved = { url: process.env.BOARD_URL, token: process.env.BOARD_TOKEN }
   const keepAlive = setInterval(() => {}, 1000)
-  const tokenFile = await waitFor(() => {
-    const d = join(home, '.config', 'board', 'local')
-    const f = existsSync(d) && readdirSync(d).find((n) => n.endsWith('.json'))
-    return f && join(d, f)
-  }, 'vb serve token', 20_000)
+  try {
+    await waitFor(() => {
+      if (serve.exitCode !== null || serve.signalCode !== null) throw new Error(`vb serve exited: ${output.slice(-2000)}`)
+      return existsSync(tokenFile)
+    }, 'vb serve token', 60_000)
+  } catch (e) {
+    clearInterval(keepAlive)
+    throw new Error(`${e instanceof Error ? e.message : String(e)}\nvb serve output: ${output.slice(-2000)}`)
+  }
+  const env = { ...ownEnv, BOARD_URL: undefined, BOARD_TOKEN: undefined }
   return {
     url,
     home,
+    env,
     client(): Board {
       process.env.BOARD_URL = url
       process.env.BOARD_TOKEN = (JSON.parse(readFileSync(tokenFile, 'utf8')) as { token: string }).token

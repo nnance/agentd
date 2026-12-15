@@ -345,7 +345,7 @@ exits 1. A signal during startup waits for the start in progress, then stops cle
 - Only `<agent>/…` channels: the narrowed handle cannot reply where the agent was `@mentioned`
   in another channel.
 - No sandbox: Claude Code's own tools (shell, files) run as the daemon's user. A shell can open a
-  `local()` board's folder, or read `vb serve`'s token under `~/.config/board/local/`, and reach
+  `local()` board's folder, or read `vb serve`'s token under `$XDG_CONFIG_HOME/board/local/` (default `~/.config`), and reach
   the board directly, bypassing the `board` tool's guards. On a hosted board it can run `vercel`
   with the owner's login: the whole Vercel account (FU44). The env stripping only removes
   credentials from the environment.
