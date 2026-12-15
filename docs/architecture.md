@@ -186,7 +186,12 @@ board, startup lists the board's syncs for `<agent>/chat` (`syncs({ channel })`,
 A new sync is `pending` until someone in the Slack channel runs `/vercel board sync accept syn_…`;
 agentd logs that command and checks again every minute (in the background: startup never waits)
 until the sync is `active`. If it can't list or make syncs, it logs the `vercel board sync …`
-command to run instead. A sync to another Slack channel is reported, not replaced. A private agent
+command to run instead. A sync to another Slack channel is reported, not replaced. A Slack
+channel already mirroring another board channel (a renamed agent; `slack_channel_mirrored`, or
+seen in the board-wide `syncs()` listing by Slack channel ID or name) is reported with that sync's
+ID and `vercel board sync remove … --name <board>`; agentd never removes a sync, and its watcher
+asks for the mirror once the channel is free. Every `vercel board` command agentd prints carries
+`--name <board>`. A private agent
 needs `slack.acknowledgePublic: true` (config error otherwise): everyone in the Slack channel
 reads the mirrored chat whatever the board's grants say. `src/slack/sync.ts`.
 
@@ -363,6 +368,16 @@ A session is not continued after a run that `failed` for any reason but `auth` o
 error, a timeout, an early stop, a harness crash): that session may be what broke, so the thread
 starts a new one. Claude Code deletes transcripts after `cleanupPeriodDays` (30 by default);
 resuming such a session fails and the run falls back to a new one.
+
+**An agent's `cwd`.** Sessions run in agentd's home for the agent (`<home>/agents/<agent>/home`,
+with the generated context file) or, with `cwd`, in that project folder (spawn cwd and the
+`session/new` `cwd`). agentd writes nothing into a `cwd`: the instructions and rules are appended
+to the system prompt, and when the harness advertises no `systemPrompt` capability the driver puts
+the whole system prompt at the start of a new session's first prompt. Claude Code keeps sessions
+per project folder, so a session made in one folder can't be resumed from another: each record
+carries `agentd.cwd` (a 16-hex hash of the folder, a label, not part of the run schema) with its
+session, and a thread whose last session was made elsewhere (records without the label count as
+the agent's home) starts a new session, with one warning per thread, rather than a failed resume.
 
 ## The `board` tool
 

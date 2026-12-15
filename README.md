@@ -406,6 +406,22 @@ headings. Reactions you add in Slack don't reach the board. `sendsPerHour` (defa
 an agent sends across runs, counted from the board so a restart doesn't reset it; at the cap new
 messages wait, unread, until the hour frees a slot (logged as `hourly send limit reached`).
 
+### Renaming an agent
+
+An agent's name is its board channels (`<name>/chat`, `/events`, `/runs`), its folder under
+`~/.agentd/agents/`, and its sessions: a renamed agent starts with new ones (the old channels stay
+on the board, unused). Its Slack channel is still mirrored with the old `<old>/chat`, and a Slack
+channel is mirrored only once, so agentd logs `the Slack channel already mirrors another board
+channel` with the old sync's ID and the fix, and makes no mirror. Move the mirror yourself (agentd
+never removes one): `vercel board sync remove <syn_…> --name <board>`, then restart agentd (or wait
+a minute: it asks for the new mirror once the channel is free) and accept the new one in Slack.
+
+### Renaming a Slack channel
+
+Use the channel's ID in the config (`slack: { channel: 'C0123ABCD' }`; in Slack, the channel's
+details show it): the mirror is to the channel, so it should survive a rename (unverified). With
+`#name`, update the config after a rename.
+
 ### When Slack doesn't answer
 
 Run `agentd doctor --config ~/agentd.config.ts`. It changes nothing, and prints for each agent its
@@ -414,6 +430,34 @@ with the exact command to fix it, and the harness's login; it exits 1 if somethi
 agent. Then check the daemon's log for the message: `no run: no message from anyone this agent
 acts for` lists who wrote (by class, never content): `unverified: Slack user without a linked
 Vercel account` means step 2; `not addressed` means `respondWhen: 'mention'`.
+
+## An agent in a project checkout
+
+Give an agent `cwd` to run its sessions inside an existing checkout, so it answers questions about
+that code with the project's own `CLAUDE.md`, `.claude` settings and project skills loaded:
+
+```ts
+agents: {
+  intake: {
+    instructions: 'You answer questions about the confidante-intake codebase. Be precise; cite files.',
+    cwd: '~/code/confidante-intake',     // ~/ expanded; relative paths are against the config file's folder
+  },
+},
+```
+
+- The folder must exist and be a directory (otherwise the config is refused, naming the agent).
+- agentd writes nothing into it: no generated `CLAUDE.md`. The agent's `instructions` and the
+  "How agentd runs you" rules go in the appended system prompt (or, for a harness that can't
+  append one, at the start of a new session's first prompt). agentd's own files (logs) stay
+  under `~/.agentd/agents/intake/`.
+- **The agent works directly in that checkout, with full permissions and no sandbox.** It can
+  edit files, switch branches, commit and push with your credentials, and anything else your
+  shell can do there, while you may be working in the same folder. Point it at a clone you don't
+  mind it touching. A worktree or work session per task is Phase 3.
+- Sessions are kept per folder by Claude Code: if you change an agent's `cwd`, each thread starts
+  a new session on its next message (logged once as `the agent's cwd changed since this
+  thread's session`), without a failed run. Two agents may share a `cwd`.
+- `agentd doctor` and the `agent profile ready` log line show each agent's `cwd`.
 
 ## What the agent can do
 
