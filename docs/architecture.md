@@ -110,7 +110,8 @@ is 25 s per request; the SDK repeats it for agentd's 60 s waits.
 ```text
 read thread → batch → run key → (already settled? mark only) → running record → typing
   → register tool → open session (resume / load / new) → label session → prompt (pointer)
-  → supervise (turn | runMinutes timeout | shutdown) → mark → re-unread mid-run arrivals
+  → supervise (turn | runMinutes timeout | shutdown) → [one follow-up turn] → mark
+  → re-unread mid-run arrivals
   → outcome block → status label (last)
 ```
 
@@ -132,11 +133,23 @@ read thread → batch → run key → (already settled? mark only) → running r
   settles it.
 - **Prompt:** a pointer, not the content: channel, thread ID, new message IDs, and how to read and
   reply with the `board` tool. The system prompt (ACP `systemPrompt`, `append` mode, when the agent
-  advertises it) says the session's output reaches nobody.
+  advertises it), the generated context file (a closing "How agentd runs you" section) and the
+  pointer all say: only `board` tool sends reach anyone; the session ends with the turn and
+  nothing runs after it; run commands in the foreground (no `run_in_background`); don't promise a
+  later reply, say in a reply if the work can't finish this turn (FU47).
+- **Follow-up** (FU47): a turn that ended `end_turn` with nothing sent, after reaching the board
+  tool, gets one more prompt in the same session when either the model started a background task
+  (a `tool_call`/`tool_call_update` whose `rawInput.run_in_background` is true: how
+  claude-agent-acp 0.117 reports Claude Code's Bash and Agent background launches) or wrote at
+  least 20 characters of its own text (`agent_message_chunk`), which reaches nobody. The prompt
+  says why and asks for the answer through the `board` tool now, or a reply that it can't. It
+  shares the run's `runMinutes` deadline and `sendsPerRun`. Logged as `turn ended without
+  sending; asking once more` (warn).
 - **Outcomes** (status, reason):
   - `sent`: at least one send went through.
   - `silent`: the turn ended (`end_turn`) and nothing was sent; reason `no-tool-call` (and a
-    warning) if the model never called the `board` tool at all.
+    warning) if the model never called the `board` tool at all, `background-task` or
+    `unsent-text` (warning) if the follow-up sent nothing either. Marked read.
   - `failed`, `stop:refusal|max_tokens|max_turn_requests`: the turn ended early and sent nothing
     (warning). Marked read: repeating would likely end the same way.
   - `failed`, `timeout`: `runMinutes` passed; the session is cancelled with `session/cancel`, then
@@ -344,6 +357,10 @@ exits 1. A signal during startup waits for the start in progress, then stops cle
 
 - Only `<agent>/…` channels: the narrowed handle cannot reply where the agent was `@mentioned`
   in another channel.
+- Closing a session stops every process the harness started: its process group, and every
+  descendant listed by `ps` just before the close (Claude Code's background tasks run in groups of
+  their own and would otherwise outlive it, FU47). A process that already left the tree (a
+  double fork) is not found.
 - No sandbox: Claude Code's own tools (shell, files) run as the daemon's user. A shell can open a
   `local()` board's folder, or read `vb serve`'s token under `$XDG_CONFIG_HOME/board/local/` (default `~/.config`), and reach
   the board directly, bypassing the `board` tool's guards. On a hosted board it can run `vercel`

@@ -139,13 +139,25 @@ Logs are JSON lines on stderr (`agentd.log` above). In order:
 - `run settled without an answer` (warn): the turn ended with a refusal, `max_tokens` or
   `max_turn_requests` and sent nothing (`status: failed`, messages read), or the model never
   called the `board` tool (`status: silent`, reason `no-tool-call`).
+- `turn ended without sending; asking once more` (warn), reason `background-task` or
+  `unsent-text`: the model started a background task (which ends with the session) or wrote its
+  answer as plain text (which reaches nobody) and sent nothing. agentd prompts it once more in the
+  same session to reply through the `board` tool. If that sends nothing either, the run settles
+  `silent` with that reason (`run settled without an answer`, warn).
 - With `AGENTD_LOG_LEVEL=debug`: session updates, tool calls (by kind) and permission request
   titles (truncated; they can hold whole shell commands).
 
 The harness's own stderr goes to `~/.agentd/agents/<agent>/logs/harness.log` (kept beside the
 agent's home, not in it; rotated to `harness.log.1` past 5 MB). For the adapter's detailed log,
 add `env: { CLAUDE_AGENT_LOGS: '/Users/<you>/.agentd/adapter-logs' }` to the harness (an
-absolute path: `~` is not expanded in `env` values).
+absolute path: `~` is not expanded in `env` values). Expected there, and harmless: Claude
+Code's `[CLAUDE_SDK_CAN_USE_TOOL_SHADOWED] Warning: canUseTool will not be invoked: permissionMode
+'bypassPermissions' auto-approves every tool call`, once per session in `bypassPermissions` mode
+(agentd's permission responder is only the fallback for when that mode is refused).
+
+Long-running commands: a session lasts one turn, so the agent is told to run commands in the
+foreground (within `runMinutes`) and reply before its turn ends; background tasks are stopped
+with the session.
 
 ### Good to know
 
