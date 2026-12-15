@@ -1,5 +1,5 @@
 // A generic ACP harness driver: one agent process per session (per run), JSON-RPC over stdio.
-import { spawn, type ChildProcess } from 'node:child_process'
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { Readable, Writable } from 'node:stream'
@@ -280,12 +280,26 @@ export class AcpDriver implements HarnessDriver {
     let stopping: Promise<void> | undefined
     const stop = () =>
       (stopping ??= (async () => {
+        // Before anything exits, note every process the harness started. Its process group isn't
+        // enough: Claude Code starts background tasks in groups (sessions) of their own, and once
+        // the harness is gone they are orphans no one stops (TRACKER FU47).
+        const started = child.pid !== undefined && child.exitCode === null && child.signalCode === null ? descendantsOf(child.pid) : []
         conn.close()
         child.stdin!.end()
         if (child.exitCode === null && child.signalCode === null) {
           if (!(await withTimeout(exited, this.o.closeTimeoutMs ?? 2000).then(() => true, () => false))) child.kill('SIGKILL')
         }
         killGroup()
+        for (const pid of started) {
+          for (const target of [-pid, pid]) {
+            try {
+              process.kill(target, 'SIGKILL')
+            } catch {
+              // gone, or not a group leader
+            }
+          }
+        }
+        if (started.length) log.debug('harness descendants stopped', { pid: child.pid, count: started.length })
       })())
     return { child, conn, stop }
   }
@@ -314,6 +328,34 @@ export class AcpDriver implements HarnessDriver {
     write(`--- ${new Date().toISOString()} pid ${child.pid} started: ${this.id}\n`)
     return write
   }
+}
+
+/**
+ * Every process below `root`, from one `ps` listing (`-A -o pid=,ppid=`, the same on Linux and
+ * macOS). Best effort: an empty list when `ps` fails.
+ */
+export function descendantsOf(root: number): number[] {
+  let out: string
+  try {
+    out = execFileSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', timeout: 2000 })
+  } catch {
+    return []
+  }
+  const children = new Map<number, number[]>()
+  for (const line of out.split('\n')) {
+    const [pid, ppid] = line.trim().split(/\s+/).map(Number)
+    if (!pid || ppid === undefined || Number.isNaN(ppid)) continue
+    children.set(ppid, [...(children.get(ppid) ?? []), pid])
+  }
+  const found: number[] = []
+  const queue = [...(children.get(root) ?? [])]
+  while (queue.length) {
+    const pid = queue.shift()!
+    if (found.includes(pid)) continue
+    found.push(pid)
+    queue.push(...(children.get(pid) ?? []))
+  }
+  return found
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
