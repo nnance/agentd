@@ -129,7 +129,10 @@ Logs are JSON lines on stderr (`agentd.log` above). In order:
   respondTo, respondWhen, sendsPerHour), `harness login checked` with `state: ok` (or `unknown`
   if the harness doesn't say), then `agents ready`.
 - `no run: no message from anyone this agent acts for` (info): the message's author isn't one the
-  agent's `respondTo` allows; `authors` says who, by class (never the content). On a `vb serve`
+  agent's `respondTo` allows; `authors` says who, by class (never the content). If the authors
+  are verified people and the agent answers only its owner, the line also has `owner` and
+  `persons`, and is a warning the first time for each person: if one of them is you,
+  `owner.actor` is wrong (remove it; agentd refuses a bare name like `nick` at startup). On a `vb serve`
   board, posts from you count as yours.
 - `hourly send limit reached; the batch waits` (warn): `sendsPerHour` (default 10); the message
   stays unread until a slot frees.

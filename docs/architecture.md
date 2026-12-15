@@ -130,12 +130,28 @@ credential, never from names, handles, labels or text. References are @vercel/bo
 as profiles named after the Slack user (`…+slack-T…:user:U…`), with `author.kind: 'external'`,
 `author.platform: 'slack'`, and `author.person` set to the Vercel user once that Slack user has
 linked their account (docs: concepts/sync, "Recognize a teammate who writes from Slack": "no
-deployment can write as it"). `author.person` is only believed under that exact principal: any
+deployment can write as it"). The owner's first real mirrored message showed exactly that:
+`by.principal: "vercel:project:board-sync:production"`, `by.profile: "slack-T…:user:U…"`,
+`author.kind: "external"`, `platform: "slack"`, `via: { name: "board-sync", environment:
+"production" }`, `person: "vercel:user:<id>"` (the same form as `me().principal`),
+`verified: true`, `from: "board-sync/slack-T…"`, and an `origin`. On a hosted board agentd also
+requires `author.verified === true` (`ActorView.verified`, routes 2487: "the board checked who
+they are rather than taking their name from what they sent"; every actor on Vercel's board) before
+believing `person`: it adds nothing the principal check doesn't, but costs nothing and guards
+against a mirror writing for an author the board didn't check. `author.person` is only believed under that exact principal: any
 credential with a sync key can import a platform user with any `person` (checked on `local()`:
 another principal's `syncImport` with `person` set to the owner is stored as given), so a
 deployment's own sync, a teammate's script, or a preview deployment of a project named like the
 mirror (`…:board-sync:preview`) are all unverified. Display names and handles are never read for
 identity: a teammate named "Owner" is still a teammate.
+
+**Owner ID.** `owner.actor` is compared exactly, so at startup (and in `doctor`) it must be an
+actor ID of the board's form (`vercel:…` hosted, `local:…` on `vb serve`, `board:…` on `local()`):
+a bare name such as `nick` stops startup with the signed-in principal as the suggested fix. A
+well-formed ID other than the signed-in person (hosted, `vb serve`) is a warning: legitimate for a
+daemon running under a service identity, usually a mistake. When an owner-only agent refuses
+messages whose only authors are verified people, the log line carries `owner` and `persons`, and
+the first time for each person it is a warning.
 
 **Gate** (`src/trust/gate.ts`, in the runner before anything is written): a batch with no trusted
 message starts no run; it is marked read and logged at info with each author's class and the
