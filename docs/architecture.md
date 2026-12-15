@@ -1,4 +1,4 @@
-# agentd architecture (as built, Phase 1)
+# agentd architecture (as built, Phase 1, plus hosted mode)
 
 What the prototype does today, and where it falls short. The design document is linked from
 [`TRACKER.md`](TRACKER.md); this file describes the code.
@@ -25,10 +25,55 @@ Three rules hold throughout:
 3. **Sessions are disposable; the board is the durable state.** Run records and session IDs live on
    the board, not in the daemon's memory.
 
+## Boards
+
+`board` in the config picks one of three (`src/board/gateway.ts`, `openBoard`):
+
+- `dir`: `local()` in that folder, in-process (SQLite). Actors `board:client[:<profile>]`.
+- `url`: a `vb serve` board over HTTP, through `BOARD_URL` (how 0.81's `board()` finds one).
+  Actors `local:user:<user>[+<profile>]`.
+- neither: the team's hosted board, `board({ name, team? })`, with the SDK's credentials (0.81,
+  in order: a deployment's OIDC token, `BOARD_TOKEN`, `VERCEL_AUTH_TOKEN`, `vercel login`; never
+  `VERCEL_TOKEN`). Actors `vercel:user:<id>[+<profile>]` (expected; unverified, FU38).
+
+For `url` and hosted, `BOARD_URL`, `BOARD_PROFILE` and `BOARD_AVATAR` are removed from the
+daemon's environment first (a stale `BOARD_URL` would send a hosted daemon to another board; a
+`BOARD_PROFILE` would make the base handle a profile). Credentials and `VERCEL_ORG_ID` stay in
+the daemon; the harness gets no `BOARD_*`/`VERCEL_*` variable at all (`src/harness/env.ts`).
+
+**Startup check** (`src/board/access.ts`, before anything is written): `me()` and `discovery()`,
+logged as `on the board` (board, kind, team, URL, actor, principal, `person`/`deployment`, the
+credential source by name). An access failure (401 or `not_logged_in`-style codes: sign-in;
+403/404 or `no_team`/`no_board`: the team or board) becomes a `BoardAccessError` with a `fix`,
+and `agentd start` exits 1. Then the schemas are registered, then privacy.
+
+**Identity.** Nothing compares actor formats. The agent's own actor is its boot record's
+`by.actor`; a message is the agent's own only when its actor is exactly that. The base actor
+(on a hosted board, the owner posting as themselves: the same person as the daemon) and every
+other profile are others (`test/e2e.test.ts`, "identity"; over `vb serve` in
+`test/restart.test.ts`). `owner.actor` defaults to the credentials' principal; it is only used in
+the system prompt.
+
+**Private channels** (`board.private`, default on hosted; refused with `dir`, whose
+`board:client` is not a person). Before an agent's channels exist, `createChannel(agent,
+{ private: true })` (0.81 `client.d.mts`): the SDK writes a grant letting the creator's person in
+at `<agent>/`, then one closing `<agent>/` to `everyone`, then the channel; chat, events and runs
+are made under the lock. On later starts `grants()` shows the lock and nothing is written; grants
+that let others in are logged. Refused with the commands to fix it: channels already there and
+open, a grant reaching `<agent>/` with no lock (a half-made private channel), no right to list
+grants, or to close to everyone (team Owners only). A profile keeps its person's access, so the
+agent and its narrowed tool handle get in (checked on `vb serve`; FU41 on hosted).
+
+**Board errors at run time.** The supervisor (below) waits at least a 429's `retryAfter`; an
+access error in the loop is logged with its `fix`. `inbox.wait` answering `cursor_expired` or
+`invalid_cursor` makes the loop list the inbox again rather than restart. The hosted long-poll
+is 25 s per request; the SDK repeats it for agentd's 60 s waits.
+
 ## Startup, per agent
 
-1. Create `<agent>/chat`, `<agent>/events`, `<agent>/runs` (idempotent) and register the
-   `agentd-run@2` schema (see "Schema versions").
+1. (Once, at daemon start: the board check, the `agentd-run@2` schema (see "Schema versions"),
+   and with `board.private` the agent's private `<agent>` channel; see "Boards".) Create
+   `<agent>/chat`, `<agent>/events`, `<agent>/runs` (idempotent).
 2. `inbox.follow` `<agent>/chat` and `<agent>/events` (and unfollow `<agent>/`, which Phase 1
    builds followed, so posts in `<agent>/runs` don't wake the agent). A follow only catches posts
    made after it (spike S1), so this happens before anything else.
@@ -288,7 +333,8 @@ the agent can do, auto-approved. That is the chosen default; `settingSources`,
 
 Each agent's worker is supervised. Any error outside a run (the board unreachable, `inbox.wait` or
 `inbox.items` failing, preparing the agent) restarts the worker after a backoff (1 s doubling to
-60 s, reset once the inbox lists again): profile set-up, reconcile and the loop run again. With
+60 s, reset once the inbox lists again; at least a 429's `retryAfter`): profile set-up, reconcile
+and the loop run again. With
 `board.url`, the board handle is re-opened first, so a restarted `vb serve` with a new token is
 picked up (checked by hand: the daemon logged `invalid token`, restarted its loop and answered the
 next post). If a worker ever ends other than by `stop()`, `Daemon.fatal` rejects and `agentd start`
@@ -300,14 +346,19 @@ exits 1. A signal during startup waits for the start in progress, then stops cle
   in another channel.
 - No sandbox: Claude Code's own tools (shell, files) run as the daemon's user. A shell can open a
   `local()` board's folder, or read `vb serve`'s token under `~/.config/board/local/`, and reach
-  the board directly, bypassing the `board` tool's guards. The env stripping only removes
+  the board directly, bypassing the `board` tool's guards. On a hosted board it can run `vercel`
+  with the owner's login: the whole Vercel account (FU44). The env stripping only removes
   credentials from the environment.
+- Hosted mode has not run against Vercel's service (TRACKER S2, FU35-FU46): it is built from the
+  0.81 types and source, unit-tested, and its private-channel and identity paths are tested
+  against `vb serve`, which shares the protocol.
 - Threads longer than 200 replies: only the newest 200 are read when building a batch.
 - `agentd status` is not implemented.
 - The cross-process tests share one `local()` folder between the test and the daemon; a post from
   the test reaches the daemon's `inbox.wait` within about 3 s there (SQLite polling). `board.url`
-  has one automated test: `vb serve` started by the test (with a home of its own for the token),
-  the daemon as a child process, a post answered over HTTP. `url` is passed to `board()` through
+  has automated tests: `vb serve` started by the test (with a home of its own for the token),
+  the daemon as a child process, an unprofiled post answered over HTTP, and `board.private` with
+  `vb serve`'s real grants. `url` is passed to `board()` through
   `BOARD_URL`, set on the daemon's own process (and stripped from the harness's). The HTTP client
   holds nothing to close; re-opening after an error replaces it.
 - "Never contacted its board server" assumes Claude Code connects to a session's HTTP MCP servers
