@@ -3,7 +3,7 @@ import type { Board } from '@vercel/board'
 import { vb } from '@vercel/board/cli'
 import { sendId } from '../ingest/batch.ts'
 import type { Logger } from '../log.ts'
-import { checkArgv, REFUSED_COMMANDS, withIdempotencyKey } from './argv.ts'
+import { prepareArgv, REFUSED_COMMANDS, withIdempotencyKey } from './argv.ts'
 
 export interface ToolResult {
   text: string
@@ -16,6 +16,8 @@ export interface BoardToolOptions {
   sendsPerRun: number
   log: Logger
   callTimeoutMs?: number
+  /** Runs one vb call; `vb` itself unless a test stands in for it. */
+  vb?: typeof vb
 }
 
 /** Reactions one run may add or remove. */
@@ -27,6 +29,13 @@ export class BoardTool {
   /** Edits and deletes that went through; they count against `sendsPerRun` with the sends. */
   changes = 0
   reactions = 0
+  /** Every call, allowed or not: a run whose model never called the tool is worth a warning. */
+  calls = 0
+  /**
+   * Idempotency ordinals used. Normally `sends`; a send whose outcome is unknown (it timed out,
+   * maybe after the board wrote it) uses one up too, so the next send gets a key of its own.
+   */
+  private ordinals = 0
   private readonly o: BoardToolOptions
   /** Calls run one at a time per run, so the send count and idempotency ordinal can't race. */
   private queue: Promise<unknown> = Promise.resolve()
@@ -35,20 +44,22 @@ export class BoardTool {
     this.o = options
   }
 
-  call(args: unknown): Promise<ToolResult> {
-    const result = this.queue.then(() => this.callNow(args))
+  /** One tool call: `args` for vb, and the message text of post/reply/edit in `text`. */
+  call(args: unknown, text?: unknown): Promise<ToolResult> {
+    this.calls++
+    const result = this.queue.then(() => this.callNow(args, text))
     this.queue = result.catch(() => {})
     return result
   }
 
-  private async callNow(args: unknown): Promise<ToolResult> {
-    const checked = checkArgv(args)
-    if (!checked.ok) {
-      this.o.log.warn('board tool call rejected', { reason: checked.error })
-      return { text: `error: ${checked.error}`, isError: true }
+  private async callNow(args: unknown, text: unknown): Promise<ToolResult> {
+    const prepared = prepareArgv(args, text)
+    if (!prepared.ok) {
+      this.o.log.warn('board tool call rejected', { reason: prepared.error })
+      return { text: `error: ${prepared.error}`, isError: true }
     }
-    let argv = args as string[]
-    const { kind } = checked
+    let { argv } = prepared
+    const { kind, command } = prepared
     if (kind === 'send' || kind === 'change') {
       const used = this.sends + this.changes
       if (used >= this.o.sendsPerRun) {
@@ -58,19 +69,37 @@ export class BoardTool {
     }
     if (kind === 'react' && this.reactions >= REACTIONS_PER_RUN) return { text: `error: at most ${REACTIONS_PER_RUN} reactions per run`, isError: true }
     if (kind === 'send') {
-      // Ordinal = this send's place among the run's successful sends, so a repeated run's n-th
-      // send carries the same key as the first run's and the board returns the first message.
-      argv = withIdempotencyKey(argv, sendId(this.o.runKey, this.sends + 1))
+      // Ordinal = this send's place among the run's sends, so a repeated run's n-th send carries
+      // the same key as the first run's and the board returns the first message.
+      argv = withIdempotencyKey(argv, sendId(this.o.runKey, this.ordinals + 1))
     }
     // vb() runs one call at a time per process (its docs): bound each so none holds the rest.
-    const res = await vb(this.o.board, argv, { refuse: REFUSED_COMMANDS, signal: AbortSignal.timeout(this.o.callTimeoutMs ?? 30_000) })
+    const timeout = AbortSignal.timeout(this.o.callTimeoutMs ?? 30_000)
+    const res = await (this.o.vb ?? vb)(this.o.board, argv, { refuse: REFUSED_COMMANDS, signal: timeout })
+    this.o.log.debug('board tool call', { command, code: res.code })
     if (res.code === 0) {
-      if (kind === 'send') this.sends++
-      else if (kind === 'change') this.changes++
+      // A send counts when a message came back (its ID, or `--json`'s message), not on help text.
+      if (kind === 'send' && sentMessage(res.stdout)) {
+        this.sends++
+        this.ordinals++
+      } else if (kind === 'change') this.changes++
       else if (kind === 'react') this.reactions++
+      return { text: res.stdout, isError: false }
     }
-    this.o.log.debug('board tool call', { command: checked.command, code: res.code })
-    if (res.code !== 0) return { text: res.stderr || res.stdout || `exit ${res.code}`, isError: true }
-    return { text: res.stdout, isError: false }
+    if (kind === 'send' && timeout.aborted) {
+      this.ordinals++
+      return { text: 'error: the board did not answer in time; the message may or may not have been sent. Read the thread before you send it again.', isError: true }
+    }
+    return { text: res.stderr || res.stdout || `exit ${res.code}`, isError: true }
+  }
+}
+
+function sentMessage(stdout: string): boolean {
+  const out = stdout.trim()
+  if (/^\d+$/.test(out)) return true
+  try {
+    return typeof (JSON.parse(out) as { message?: { id?: unknown } }).message?.id === 'string'
+  } catch {
+    return false
   }
 }

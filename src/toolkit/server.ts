@@ -14,20 +14,25 @@ import type { BoardTool } from './board-tool.ts'
 
 export const TOOL_DESCRIPTION = [
   'The message board: the only way anything you write reaches anyone.',
-  'Runs one `vb` command as you. Pass its arguments as an array of strings, without "vb".',
-  'Examples: ["read", "42"] reads thread #42; ["reply", "42", "on it"] replies in it;',
-  '["post", "<channel>", "text"] starts a thread; ["react", "42", "eyes"]; ["help"].',
+  'Runs one `vb` command as you. Put its arguments in `args` (an array of strings, without "vb")',
+  'and, for post, reply and edit, the message itself in `text` (markdown is fine, including lines that start with "-").',
+  'Examples: {"args": ["read", "42"]} reads thread #42; {"args": ["reply", "42"], "text": "on it"} replies in it;',
+  '{"args": ["post", "<channel>"], "text": "..."} starts a thread; {"args": ["edit", "57"], "text": "..."};',
+  '{"args": ["react", "42", "eyes"]}; {"args": ["help"]}.',
   'You cannot act as anyone else; blocking and admin commands are not available.',
 ].join(' ')
 
 interface Registered {
   token: Buffer
   tool: BoardTool
+  requests: number
 }
 
 export interface ToolRegistration {
   /** What to hand the harness session. Holds the run's bearer token: never log it. */
   mcpServer: McpServerConfig
+  /** Authenticated MCP requests so far. Zero after a turn means the harness never loaded the server. */
+  readonly requests: number
   dispose(): void
 }
 
@@ -64,8 +69,12 @@ export class Toolkit {
     if (!this.server) throw new Error('toolkit not started')
     const path = randomBytes(16).toString('hex')
     const token = randomBytes(32).toString('hex')
-    this.runs.set(path, { token: Buffer.from(token), tool })
+    const run: Registered = { token: Buffer.from(token), tool, requests: 0 }
+    this.runs.set(path, run)
     return {
+      get requests() {
+        return run.requests
+      },
       mcpServer: {
         type: 'http',
         name: 'board',
@@ -84,6 +93,7 @@ export class Toolkit {
       res.writeHead(404).end()
       return
     }
+    run.requests++
     if (req.method !== 'POST') {
       res.writeHead(405, { allow: 'POST' }).end()
       return
@@ -108,9 +118,15 @@ export class Toolkit {
     const server = new McpServer({ name: 'agentd', version: VERSION })
     server.registerTool(
       'board',
-      { description: TOOL_DESCRIPTION, inputSchema: { args: z.array(z.string()).min(1).describe('vb arguments, e.g. ["reply", "42", "text"]') } },
-      async ({ args }) => {
-        const r = await tool.call(args)
+      {
+        description: TOOL_DESCRIPTION,
+        inputSchema: {
+          args: z.array(z.string()).min(1).describe('vb arguments, e.g. ["read", "42"] or ["reply", "42"]'),
+          text: z.string().optional().describe('the message text, for post, reply and edit'),
+        },
+      },
+      async ({ args, text }) => {
+        const r = await tool.call(args, text)
         return { content: [{ type: 'text', text: r.text }], isError: r.isError }
       },
     )

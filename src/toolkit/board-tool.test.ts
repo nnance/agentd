@@ -3,6 +3,7 @@ import { board, type Board } from '@vercel/board'
 import { local, type LocalBackend } from '@vercel/board/backend-local'
 import { toolCan } from '../board/gateway.ts'
 import { silentLogger } from '../log.ts'
+import { vb } from '@vercel/board/cli'
 import { BoardTool } from './board-tool.ts'
 
 let backend: LocalBackend
@@ -98,5 +99,46 @@ describe('board tool: verification pass findings (fixed)', () => {
     const record = await team.as('assistant').post('assistant/runs', { text: 'run record', noSync: true })
     expect((await tool().call(['edit', record.id, 'tampered'])).isError).toBe(true)
     expect((await tool().call(['delete', record.id])).isError).toBe(true)
+  })
+})
+
+describe('board tool: text and help (code review)', () => {
+  it('sends text that starts with a dash, from the text field or from args', async () => {
+    const t = tool()
+    expect((await t.call(['reply', root], '- one\n- two')).isError).toBe(false)
+    expect((await t.call(['reply', root, '-5'])).isError).toBe(false)
+    expect((await t.call(['reply', root], '--as owner')).isError).toBe(false) // text, not a flag
+    expect((await team.thread(root)).replies.map((m) => m.text)).toEqual(['- one\n- two', '-5', '--as owner'])
+    expect(await authors()).toEqual([AGENT, AGENT, AGENT])
+    expect(t.sends).toBe(3)
+  })
+
+  it('help on a send command is not a send', async () => {
+    const t = tool({ sendsPerRun: 1 })
+    for (const args of [['post', '--help'], ['reply', '-h'], ['reply', root, 'x', '--help']]) {
+      const r = await t.call(args)
+      expect(r.isError).toBe(false)
+      expect(r.text).toMatch(/^usage:/)
+    }
+    expect(t.sends).toBe(0)
+    expect((await t.call(['reply', root], 'the one real send')).isError).toBe(false)
+    expect(t.sends).toBe(1)
+  })
+
+  it('a send that times out after the board wrote it does not lend its key to the next send', async () => {
+    let slow = true
+    // The board writes the reply, then the call outlives the tool's timeout (as over HTTP).
+    const lagging: typeof vb = async (board, argv, opts) => {
+      const res = await vb(board, argv, { refuse: opts?.refuse ?? [] })
+      if (!slow) return res
+      await new Promise((r) => opts!.signal!.addEventListener('abort', r, { once: true }))
+      return { code: 130, stdout: '', stderr: 'error: Stopped before it could post.' }
+    }
+    const t = new BoardTool({ board: narrowed(), runKey: 'q'.repeat(32), sendsPerRun: 5, log: silentLogger, callTimeoutMs: 150, vb: lagging })
+    const first = await t.call(['reply', root], 'first')
+    expect(first).toEqual({ isError: true, text: expect.stringMatching(/may or may not have been sent/) })
+    slow = false
+    expect((await t.call(['reply', root], 'second')).isError).toBe(false)
+    expect((await team.thread(root)).replies.map((m) => m.text)).toEqual(['first', 'second'])
   })
 })
