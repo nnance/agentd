@@ -1,4 +1,5 @@
-import { writeFileSync } from 'node:fs'
+import { existsSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { tempDir } from '../../test/helpers.ts'
@@ -35,7 +36,7 @@ describe('config', () => {
 
   it('resolves relative harness paths against the config folder (the harness runs in the agent home)', () => {
     const c = parseConfig({ ...valid(), harnesses: { 'claude-code': { command: 'bin/acp', args: ['./node_modules/x/index.js', '../y.js', '--flag', 'plain'] } } }, '/base/cfg')
-    expect(c.harnesses['claude-code']).toEqual({ command: '/base/cfg/bin/acp', args: ['/base/cfg/node_modules/x/index.js', '/base/y.js', '--flag', 'plain'] })
+    expect(c.harnesses['claude-code']).toEqual({ command: '/base/cfg/bin/acp', args: ['/base/cfg/node_modules/x/index.js', '/base/y.js', '--flag', 'plain'], env: {} })
     expect(parseConfig(valid(), '/base').harnesses['claude-code']!.command).toBe('claude-agent-acp')
   })
 
@@ -75,5 +76,43 @@ describe('config', () => {
     writeFileSync(join(dir, 'none.ts'), 'export const x = 1\n')
     await expect(loadConfig(join(dir, 'none.ts'))).rejects.toThrow(/no default export/)
     await expect(loadConfig(join(dir, 'missing.ts'))).rejects.toThrow(/cannot load/)
+  })
+
+  it('runs the adapter shipped with agentd when the harness has no command or args, or no harnesses are given', () => {
+    const { harnesses: _h, defaults: _d, ...rest } = valid()
+    for (const input of [{ ...valid(), harnesses: { 'claude-code': {} } }, { ...rest, defaults: { limits: { runMinutes: 10, sendsPerRun: 3 } } }]) {
+      const h = parseConfig(input, '/base').harnesses['claude-code']!
+      expect(h.command).toBe(process.execPath)
+      expect(h.args).toHaveLength(1)
+      expect(h.args[0]).toMatch(/claude-agent-acp[/\\]dist[/\\]index\.js$/)
+      expect(existsSync(h.args[0]!)).toBe(true)
+    }
+    // args without a command run under this Node.
+    expect(parseConfig({ ...valid(), harnesses: { 'claude-code': { args: ['./acp.js'] } } }, '/base').harnesses['claude-code']).toMatchObject({ command: process.execPath, args: ['/base/acp.js'] })
+  })
+
+  it('expands ~/ in home, board.dir and harness paths', () => {
+    const c = parseConfig({ ...valid(), home: '~/agents', board: { name: 'home', dir: '~/.board' }, harnesses: { 'claude-code': { command: '~/bin/acp', args: ['~/x.js'] } } }, '/base')
+    expect(c.home).toBe(join(homedir(), 'agents'))
+    expect(c.board.dir).toBe(join(homedir(), '.board'))
+    expect(c.harnesses['claude-code']).toMatchObject({ command: join(homedir(), 'bin/acp'), args: [join(homedir(), 'x.js')] })
+  })
+
+  it('caps runMinutes at a day', () => {
+    expect(errorOf({ ...valid(), defaults: { harness: 'claude-code', limits: { runMinutes: 1441, sendsPerRun: 1 } } })).toContain('defaults.limits.runMinutes: at most 1440')
+  })
+
+  it('takes the permission mode from the agent, else the harness, else bypassPermissions; and env and settingSources', () => {
+    const c = parseConfig({
+      ...valid(),
+      harnesses: { 'claude-code': { command: 'acp', permissionMode: 'acceptEdits', env: { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' }, settingSources: ['project'] } },
+      agents: { a: { instructions: 'x' }, b: { instructions: 'y', permissionMode: 'default' } },
+    })
+    expect(agentSettings(c, 'a').permissionMode).toBe('acceptEdits')
+    expect(agentSettings(c, 'b').permissionMode).toBe('default')
+    expect(agentSettings(c, 'a').harness).toMatchObject({ env: { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' }, settingSources: ['project'] })
+    expect(agentSettings(parseConfig(valid()), 'assistant').permissionMode).toBe('bypassPermissions')
+    expect(errorOf({ ...valid(), agents: { a: { instructions: 'x', permissionMode: 'yolo' } } })).toContain('agents.a.permissionMode')
+    expect(errorOf({ ...valid(), harnesses: { 'claude-code': { command: 'x', bogus: 1 } } })).toMatch(/harnesses.claude-code/)
   })
 })
