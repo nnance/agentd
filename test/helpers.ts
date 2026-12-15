@@ -24,6 +24,8 @@ export function removeTempDirs(): void {
 export type MockMode =
   | 'reply'
   | 'silent'
+  | 'unsent-text'
+  | 'background'
   | 'hang'
   | 'reply-then-hang'
   | 'impersonate'

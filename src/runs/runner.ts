@@ -11,7 +11,7 @@ import type { Logger } from '../log.ts'
 import { errorText } from '../log.ts'
 import { BoardTool } from '../toolkit/board-tool.ts'
 import type { Toolkit } from '../toolkit/server.ts'
-import { pointerPrompt } from './prompt.ts'
+import { followUpPrompt, pointerPrompt } from './prompt.ts'
 import { isSettled, type RunRecord, type RunRecords, type RunStatus, type Settlement } from './records.ts'
 
 export interface RunnerOptions {
@@ -97,6 +97,8 @@ export class Runner {
     const tool = new BoardTool({ board: profile.toolHandle, runKey: key, sendsPerRun: this.o.limits.sendsPerRun, log })
     const reg = this.o.toolkit.register(tool)
     let session: HarnessSession | undefined
+    const watch = new TurnWatch()
+    const deadline = Date.now() + this.o.limits.runMinutes * 60_000
     try {
       try {
         session = await this.o.driver.open({
@@ -106,7 +108,10 @@ export class Runner {
           mcpServers: [reg.mcpServer],
           ...(this.o.permissionMode ? { permissionMode: this.o.permissionMode } : {}),
           signal,
-          onUpdate: (u) => onUpdate(log, u),
+          onUpdate: (u) => {
+            watch.see(u)
+            onUpdate(log, u)
+          },
           onPermission: async (r) => {
             const decision = allowAll(r)
             const meta = r.toolCall._meta as { claudeCode?: { toolName?: unknown } } | undefined
@@ -129,7 +134,20 @@ export class Runner {
       }
       if (session.sessionId !== record.session) await records.setSession(record, session.sessionId)
       log.info('session open', { session: session.sessionId, resumed: session.resumed, mode: session.mode ?? null })
-      const end = await this.supervise(session, pointerPrompt(batch), signal)
+      let end = await this.supervise(session, pointerPrompt(batch), signal, deadline)
+      // A turn that ended with nothing sent, but with text the model wrote to nobody, or with
+      // work left in a background task (which ends with the session): one follow-up in the same
+      // session, within the same time and send limits, before settling.
+      let unanswered: Unanswered | undefined
+      if (end.kind === 'done' && tool.sends === 0 && !EARLY_STOPS.has(end.stopReason) && reg.requests > 0) {
+        unanswered = watch.unanswered()
+        if (unanswered) {
+          log.warn('turn ended without sending; asking once more', { reason: unanswered, textChars: watch.textChars })
+          watch.reset()
+          end = await this.supervise(session, followUpPrompt(batch, unanswered), signal, deadline)
+          log.info('follow-up turn ended', { sends: tool.sends, ...(end.kind === 'done' ? { stopReason: end.stopReason } : { end: end.kind }) })
+        }
+      }
       if (end.kind === 'shutdown') {
         log.info('run interrupted by shutdown; items stay unread', { sends: tool.sends })
         return { status: 'unsettled', key }
@@ -144,7 +162,7 @@ export class Runner {
         return await this.unavailable(record, batch.items, 'harness', 0, new Error('the session never reached the board tool server'), log)
       }
       await this.checkpoint('turn-ended')
-      const outcome = this.outcome(end, tool)
+      const outcome = this.outcome(end, tool, unanswered)
       // Order matters for crashes: marks first, the status label last. Until the label says
       // otherwise the record is `running`, and startup repeats the run.
       await this.markDone(batch.thread, batch.last)
@@ -162,7 +180,7 @@ export class Runner {
     }
   }
 
-  private outcome(end: Exclude<TurnEnd, { kind: 'shutdown' }>, tool: BoardTool): Settlement & { status: 'sent' | 'silent' | 'failed' } {
+  private outcome(end: Exclude<TurnEnd, { kind: 'shutdown' }>, tool: BoardTool, unanswered?: Unanswered): Settlement & { status: 'sent' | 'silent' | 'failed' } {
     const sends = tool.sends
     if (end.kind === 'timeout') return { status: 'failed', sends, reason: 'timeout', error: `timed out after ${this.o.limits.runMinutes} min` }
     if (end.kind === 'error') return { status: 'failed', sends, reason: 'error', error: errorText(end.error, 200) }
@@ -170,6 +188,8 @@ export class Runner {
     if (sends > 0) return { status: 'sent', sends, stopReason }
     if (EARLY_STOPS.has(stopReason)) return { status: 'failed', sends, stopReason, reason: `stop:${stopReason}` }
     if (tool.calls === 0) return { status: 'silent', sends, stopReason, reason: 'no-tool-call' }
+    // Asked once more and still nothing sent: the promised or written answer never went out.
+    if (unanswered) return { status: 'silent', sends, stopReason, reason: unanswered }
     return { status: 'silent', sends, stopReason }
   }
 
@@ -205,8 +225,8 @@ export class Runner {
     await this.checkpoint('remarked')
   }
 
-  /** Prompts and waits for the turn, the run's time limit, or shutdown, whichever comes first. */
-  private async supervise(session: HarnessSession, text: string, signal: AbortSignal): Promise<TurnEnd> {
+  /** Prompts and waits for the turn, the run's deadline (`runMinutes` from its start), or shutdown, whichever comes first. */
+  private async supervise(session: HarnessSession, text: string, signal: AbortSignal, deadline: number): Promise<TurnEnd> {
     const turn: Promise<TurnEnd> = session.prompt(text).then(
       (r) => ({ kind: 'done', stopReason: r.stopReason }),
       (error: unknown) => ({ kind: 'error', error }),
@@ -214,7 +234,7 @@ export class Runner {
     let timer: NodeJS.Timeout | undefined
     let onAbort: (() => void) | undefined
     const stop = new Promise<TurnEnd>((resolve) => {
-      timer = setTimeout(() => resolve({ kind: 'timeout' }), this.o.limits.runMinutes * 60_000)
+      timer = setTimeout(() => resolve({ kind: 'timeout' }), Math.max(0, deadline - Date.now()))
       onAbort = () => resolve({ kind: 'shutdown' })
       if (signal.aborted) onAbort()
       else signal.addEventListener('abort', onAbort, { once: true })
@@ -244,6 +264,42 @@ function sessionToContinue(past: RunRecord[]): string | undefined {
   if (!last) return undefined
   if (last.status === 'failed' && last.reason !== 'auth' && last.reason !== 'limit') return undefined
   return last.session
+}
+
+/** Why a turn that sent nothing deserves one more prompt: see `TurnWatch`. */
+export type Unanswered = 'background-task' | 'unsent-text'
+
+/** Assistant text shorter than this (trimmed) is taken for narration, not an answer. */
+const UNSENT_TEXT_MIN = 20
+
+/**
+ * What a turn did besides the board tool, from its session updates: how much text the model wrote
+ * as its own message (which reaches nobody), and whether it started a background task (Claude
+ * Code's `run_in_background`, on a Bash or Agent call: claude-agent-acp 0.117 passes the tool's
+ * input as `rawInput` on `tool_call` / `tool_call_update`). Background work dies with the session.
+ */
+export class TurnWatch {
+  textChars = 0
+  background = false
+
+  see(u: SessionUpdate): void {
+    if (u.sessionUpdate === 'agent_message_chunk' && u.content.type === 'text') this.textChars += u.content.text.trim().length
+    if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
+      const input = u.rawInput as { run_in_background?: unknown } | null | undefined
+      if (input && typeof input === 'object' && input.run_in_background === true) this.background = true
+    }
+  }
+
+  unanswered(): Unanswered | undefined {
+    if (this.background) return 'background-task'
+    if (this.textChars >= UNSENT_TEXT_MIN) return 'unsent-text'
+    return undefined
+  }
+
+  reset(): void {
+    this.textChars = 0
+    this.background = false
+  }
 }
 
 function onUpdate(log: Logger, u: SessionUpdate): void {

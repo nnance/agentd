@@ -546,6 +546,70 @@ describe('daemon end to end: identity', () => {
   })
 })
 
+describe('daemon end to end: turns that end without sending (FU47)', () => {
+  const settled = async (team: Board) =>
+    waitFor(async () => (await runRecords(team, 'assistant')).find((l) => l['agentd.status'] && l['agentd.status'] !== 'running'), 'settled', 30_000)
+
+  it('unsent text: one follow-up in the same session, which replies once', async () => {
+    const { dir, team, owner, start } = sharedBoard()
+    await start({ mode: 'unsent-text' })
+    const root = await owner.post('assistant/chat', 'run sleep 45 and tell me')
+    await waitFor(async () => (await repliesBy(team, root.id, AGENT)).length === 1, 'reply after the follow-up')
+    const l = await settled(team)
+    expect([l['agentd.status'], l['agentd.reason']]).toEqual(['sent', undefined])
+    const prompts = mockLog(dir).filter((e) => e.event === 'prompt')
+    expect(prompts).toHaveLength(2)
+    expect(new Set(prompts.map((p) => p.sessionId)).size).toBe(1)
+    expect(prompts[1]!.text).toMatch(/^agentd follow-up: .*\nYour text in this session reached nobody/)
+    await waitFor(async () => (await unreadCount(team, 'assistant')) === 0, 'read')
+    expect(await repliesBy(team, root.id, AGENT)).toHaveLength(1)
+  }, 30_000)
+
+  it('unsent text, and the follow-up sends nothing too: settles silent with reason unsent-text, read', async () => {
+    const { dir, team, owner, start } = sharedBoard()
+    await start({ mode: 'unsent-text', config: { flags: ['--follow-up-silent'] } })
+    const root = await owner.post('assistant/chat', 'run sleep 45 and tell me')
+    const l = await settled(team)
+    expect([l['agentd.status'], l['agentd.reason']]).toEqual(['silent', 'unsent-text'])
+    await waitFor(async () => (await unreadCount(team, 'assistant')) === 0, 'read')
+    expect(await repliesBy(team, root.id, AGENT)).toHaveLength(0)
+    expect(mockLog(dir).filter((e) => e.event === 'follow-up')).toHaveLength(1)
+    expect(mockLog(dir).filter((e) => e.event === 'prompt')).toHaveLength(2)
+  }, 30_000)
+
+  it('a background task: the follow-up says it will not continue; it replies; the task is stopped with the harness', async () => {
+    const { dir, team, owner, start } = sharedBoard()
+    await start({ mode: 'background' })
+    const root = await owner.post('assistant/chat', 'run sleep 45 and tell me')
+    await waitFor(async () => (await repliesBy(team, root.id, AGENT)).length === 1, 'reply after the follow-up')
+    const prompts = mockLog(dir).filter((e) => e.event === 'prompt')
+    expect(prompts[1]!.text).toMatch(/You started a background task\. It stops when this session ends/)
+    const bgPid = mockLog(dir).find((e) => e.event === 'background')!.bgPid as number
+    await waitFor(() => !alive(bgPid), 'background task stopped with the harness', 10_000)
+    const l = await settled(team)
+    expect(l['agentd.status']).toBe('sent')
+  }, 30_000)
+
+  it('a background task, and the follow-up sends nothing: settles silent with reason background-task', async () => {
+    const { dir, team, owner, start } = sharedBoard()
+    await start({ mode: 'background', config: { flags: ['--follow-up-silent'] } })
+    await owner.post('assistant/chat', 'run sleep 45 and tell me')
+    const l = await settled(team)
+    expect([l['agentd.status'], l['agentd.reason']]).toEqual(['silent', 'background-task'])
+    const bgPid = mockLog(dir).find((e) => e.event === 'background')!.bgPid as number
+    await waitFor(() => !alive(bgPid), 'background task stopped with the harness', 10_000)
+  }, 30_000)
+
+  it('a short narration with nothing sent is a plain silent run: no follow-up', async () => {
+    const { dir, team, owner, start } = sharedBoard()
+    await start({ mode: 'silent' })
+    await owner.post('assistant/chat', 'fyi only')
+    const l = await settled(team)
+    expect([l['agentd.status'], l['agentd.reason']]).toEqual(['silent', undefined])
+    expect(mockLog(dir).filter((e) => e.event === 'prompt')).toHaveLength(1)
+  }, 30_000)
+})
+
 describe('daemon end to end: upgrades', () => {
   // From the owner's run: a board the first version registered `agentd-run@1` on refused the
   // changed definition under the same version, and start failed. Now the change is @2, and a

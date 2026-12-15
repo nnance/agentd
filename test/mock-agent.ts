@@ -19,15 +19,22 @@
 //   no-tool          contact the MCP server (list tools) but never call the tool
 //   crash            read, reply, then exit mid-turn while --fail-file exists (the harness dies)
 //   hang             also: after the cancel, ask for a permission and log the answer
+//   unsent-text      read, then write "I'll reply once it finishes…" as its own message and end
+//                    the turn; on agentd's follow-up prompt, reply (unless --follow-up-silent)
+//   background       read, start a detached `sleep 300` in a session of its own (as Claude Code's
+//                    run_in_background does) with a matching tool_call, and end the turn; on the
+//                    follow-up, reply (unless --follow-up-silent)
 //
 // --fail <kind>: while --fail-file exists, each prompt fails before doing anything, as
 // claude-agent-acp does: auth (-32000), quota (-32003), rate_limit / overloaded / invalid_request
 // (-32603 with data.errorKind), crash (the process exits). Delete the file and it recovers.
 // --no-bypass: offer no bypassPermissions mode (as Claude Code does for root).
+// --follow-up-silent: on agentd's follow-up prompt, write text again and send nothing.
 // --auth <state>: advertise auth status and answer auth/status with this state.
 //
 // Every prompt also sends tool_call, plan, usage and mode updates, and two permission requests:
 // an ordinary one and one with claude-agent-acp's ExitPlanMode options.
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { Readable, Writable } from 'node:stream'
@@ -45,6 +52,7 @@ const { values } = parseArgs({
     'fail-file': { type: 'string' },
     'no-bypass': { type: 'boolean', default: false },
     auth: { type: 'string' },
+    'follow-up-silent': { type: 'boolean', default: false },
   },
 })
 const statePath = values.state!
@@ -128,6 +136,30 @@ async function act(sessionId: string, prompt: string, signal: AbortSignal, clien
     // The newest message that isn't one of this mock's own replies.
     const newest = [parsed.message, ...parsed.replies].map((m) => m.text).filter((t) => !t.startsWith('ack: ')).at(-1)
     if (mode === 'silent') return 'end_turn'
+    if (mode === 'unsent-text' || mode === 'background') {
+      const say = (text: string) => client.notify(acp.methods.client.session.update, { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } })
+      if (prompt.startsWith('agentd follow-up:')) {
+        record('follow-up', { sessionId })
+        if (values['follow-up-silent']) {
+          await say('Still waiting on it; I will reply when it is done.')
+          return 'end_turn'
+        }
+        await tool.call(['reply', thread, `ack: ${newest}`])
+        return 'end_turn'
+      }
+      if (mode === 'background') {
+        const bg = spawn('sleep', ['300'], { detached: true, stdio: 'ignore' })
+        bg.unref()
+        record('background', { sessionId, bgPid: bg.pid })
+        const rawInput = { command: 'sleep 300', run_in_background: true }
+        const meta = { claudeCode: { toolName: 'Bash' } }
+        await client.notify(acp.methods.client.session.update, { sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 'bg1', title: 'sleep 300', kind: 'execute', status: 'pending', rawInput, _meta: meta } })
+        await client.notify(acp.methods.client.session.update, { sessionId, update: { sessionUpdate: 'tool_call_update', toolCallId: 'bg1', status: 'completed', rawInput, _meta: meta } })
+        return 'end_turn'
+      }
+      await say("I'll reply once it finishes, give me a minute.")
+      return 'end_turn'
+    }
     if (mode === 'refusal' || mode === 'max_tokens') return mode
     if (mode === 'slow') await new Promise((r) => setTimeout(r, 1500))
     if (mode === 'dash') {

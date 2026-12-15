@@ -9,7 +9,7 @@ import { harnessLogFile, prepareHome } from './harness/home.ts'
 import type { HarnessDriver } from './harness/types.ts'
 import { InboxLoop } from './ingest/loop.ts'
 import { createLogger, errorText, type Logger } from './log.ts'
-import { systemPrompt } from './runs/prompt.ts'
+import { contextRules, systemPrompt } from './runs/prompt.ts'
 import { RunRecords } from './runs/records.ts'
 import { Runner, type RunnerOptions, type RunResult } from './runs/runner.ts'
 import { Toolkit } from './toolkit/server.ts'
@@ -137,7 +137,7 @@ export class Daemon {
         const team = this.board!.team
         const profile = await prepareAgent(team, name)
         log.info('agent profile ready', { actor: profile.actor, channels: Object.values(profile.channels) })
-        const home = await prepareHome(config.home, name, driver.contextFile, s.instructions)
+        const home = await prepareHome(config.home, name, driver.contextFile, s.instructions, contextRules())
         const records = new RunRecords(profile.handle, profile.channels.runs, name)
         const runner = new Runner({
           profile,
