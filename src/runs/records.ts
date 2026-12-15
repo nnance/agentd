@@ -1,6 +1,7 @@
 // Run records in `<agent>/runs`: one root message per run key, labelled so the daemon can find
 // a thread's runs (and its harness session) after a restart. The board is the durable state.
 import { block, type Board, type MessageView } from '@vercel/board'
+import { isOutage } from '../harness/errors.ts'
 
 export const RUN_SCHEMA = 'agentd-run@1'
 export type RunStatus = 'running' | 'sent' | 'silent' | 'failed' | 'interrupted'
@@ -22,6 +23,7 @@ export const runSchemaDefinition = {
       session: { type: 'string' },
       sends: { type: 'integer' },
       stopReason: { type: 'string' },
+      reason: { type: 'string' },
       error: { type: 'string' },
     },
   },
@@ -32,6 +34,8 @@ export const LABEL = {
   key: 'agentd.run',
   status: 'agentd.status',
   session: 'agentd.session',
+  /** Why a run is `failed` or `silent` (see `Settlement.reason`). */
+  reason: 'agentd.reason',
 } as const
 
 export interface RunRecord {
@@ -43,6 +47,19 @@ export interface RunRecord {
   session: string | undefined
   /** The batch's message IDs, from the record's block. */
   items: string[]
+  reason: string | undefined
+  /** When the record was written (ISO time). */
+  createdAt: string
+}
+
+/**
+ * Whether a record closes its batch for good. A failure because the agent could not run (auth,
+ * limit, harness) and an interrupted run do not: the batch runs again.
+ */
+export function isSettled(r: RunRecord): boolean {
+  if (r.status === 'sent' || r.status === 'silent') return true
+  if (r.status === 'failed') return !isOutage(r.reason)
+  return false
 }
 
 export interface Settlement {
@@ -50,6 +67,12 @@ export interface Settlement {
   sends: number
   session?: string
   stopReason?: string
+  /**
+   * For `failed`: the failure category (auth, limit, harness, error, timeout) or `stop:<reason>`
+   * for a turn that ended on refusal, max_tokens or max_turn_requests without sending.
+   * For `silent`: `no-tool-call` when the model never called the board tool.
+   */
+  reason?: string
   error?: string
 }
 
@@ -62,7 +85,7 @@ function toRecord(m: MessageView): RunRecord | null {
   if (!key || !thread || !status || !statuses.includes(status)) return null
   const data = m.blocks.find((b) => b.schema === 'agentd-run')?.data
   const items = Array.isArray(data?.items) ? data.items.filter((i): i is string => typeof i === 'string') : []
-  return { id: m.id, key, thread, status, session: l[LABEL.session] || undefined, items }
+  return { id: m.id, key, thread, status, session: l[LABEL.session] || undefined, items, reason: l[LABEL.reason] || undefined, createdAt: m.createdAt }
 }
 
 export class RunRecords {
@@ -76,10 +99,13 @@ export class RunRecords {
     this.agent = agent
   }
 
-  /** A thread's run records, most recently active first. */
+  /** A thread's run records, newest first (by when each was written; the board's order is not that). */
   async forThread(thread: string): Promise<RunRecord[]> {
     const page = await this.handle.threads({ channel: this.channel, label: { [LABEL.thread]: thread }, limit: 50 })
-    return page.threads.map((t) => toRecord(t.message)).filter((r): r is RunRecord => r !== null)
+    return page.threads
+      .map((t) => toRecord(t.message))
+      .filter((r): r is RunRecord => r !== null)
+      .sort((a, b) => (a.createdAt !== b.createdAt ? (a.createdAt < b.createdAt ? 1 : -1) : Number(b.id) - Number(a.id) || 0))
   }
 
   /** Records still marked `running`: runs a crash or a shutdown interrupted. */
@@ -88,11 +114,14 @@ export class RunRecords {
     return page.threads.map((t) => toRecord(t.message)).filter((r): r is RunRecord => r !== null)
   }
 
-  /** Writes the `running` record before the harness is prompted. Idempotent per run key. */
-  async start(input: { key: string; thread: string; items: string[]; session?: string }): Promise<RunRecord> {
+  /**
+   * Writes the `running` record before the harness is prompted. Idempotent per run key and
+   * attempt: attempt n > 0 is the batch running again after an outage or an interruption.
+   */
+  async start(input: { key: string; thread: string; items: string[]; session?: string; attempt?: number }): Promise<RunRecord> {
     const data = { run: input.key, agent: this.agent, thread: input.thread, status: 'running', items: input.items }
     const m = await this.handle.post(this.channel, {
-      id: `run-${input.key}`,
+      id: input.attempt ? `run-${input.key}-${input.attempt}` : `run-${input.key}`,
       noSync: true,
       text: `run ${input.key.slice(0, 12)} on #${input.thread}: running\n\n${block(RUN_SCHEMA, data)}`,
       labels: {
@@ -121,22 +150,25 @@ export class RunRecords {
     const data: Record<string, unknown> = { run: record.key, agent: this.agent, thread: record.thread, status: s.status, sends: s.sends }
     if (s.session ?? record.session) data.session = s.session ?? record.session
     if (s.stopReason) data.stopReason = s.stopReason
+    if (s.reason) data.reason = s.reason
     if (s.error) data.error = s.error
     await this.handle.reply(record.id, {
-      id: `settle-${record.key}`,
+      id: `settle-${record.id}`,
       noSync: true,
-      text: `${s.status}${s.error ? `: ${s.error}` : ''}\n\n${block(RUN_SCHEMA, data)}`,
+      text: `${s.status}${s.reason ? ` (${s.reason})` : ''}${s.error ? `: ${s.error}` : ''}\n\n${block(RUN_SCHEMA, data)}`,
     })
   }
 
-  async setStatus(record: RunRecord, status: Settlement['status']): Promise<void> {
-    await this.handle.label(record.id, { set: { [LABEL.status]: status } })
+  /** The status label, with the reason label in the same write: the last write of a run. */
+  async setStatus(record: RunRecord, status: Settlement['status'], reason?: string): Promise<void> {
+    await this.handle.label(record.id, { set: { [LABEL.status]: status, ...(reason ? { [LABEL.reason]: reason } : {}) } })
     record.status = status
+    record.reason = reason
   }
 
   /** `writeOutcome` then `setStatus`. */
   async settle(record: RunRecord, s: Settlement): Promise<void> {
     await this.writeOutcome(record, s)
-    await this.setStatus(record, s.status)
+    await this.setStatus(record, s.status, s.reason)
   }
 }

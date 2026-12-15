@@ -1,5 +1,5 @@
 // End-to-end in one process: a real daemon on a local board, the mock agent as the harness.
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { board, type Board } from '@vercel/board'
@@ -9,9 +9,10 @@ import { Daemon, type DaemonOptions } from '../src/daemon.ts'
 import { AcpDriver } from '../src/harness/acp.ts'
 import type { HarnessDriver } from '../src/harness/types.ts'
 import { RunRecords } from '../src/runs/records.ts'
-import { registerSchemas } from '../src/board/gateway.ts'
-import { silentLogger } from '../src/log.ts'
-import { mockLog, repliesBy, runRecords, tempDir, testConfig, unreadCount, waitFor, type MockMode } from './helpers.ts'
+import { prepareAgent, registerSchemas } from '../src/board/gateway.ts'
+import { runKey } from '../src/ingest/batch.ts'
+import { createLogger, silentLogger } from '../src/log.ts'
+import { MOCK_AGENT, mockLog, repliesBy, runRecords, tempDir, testConfig, unreadCount, waitFor, type MockMode, type TestConfigOptions } from './helpers.ts'
 
 const AGENT = 'board:client:assistant'
 let cleanup: (() => Promise<void>)[] = []
@@ -145,7 +146,7 @@ describe('daemon end to end (mock agent)', () => {
       const root = await owner.post('assistant/chat', 'env check')
       await waitFor(async () => (await repliesBy(team, root.id, AGENT)).length === 1, 'reply')
       const start = mockLog(dir).find((e) => e.event === 'start')!
-      expect(start.env).toEqual({ anthropic: false, boardToken: false, vercelToken: false })
+      expect(start.env).toEqual({ anthropic: false, boardToken: false, vercelToken: false, claudecode: false, extra: null })
     } finally {
       for (const k of ['ANTHROPIC_API_KEY', 'BOARD_TOKEN', 'VERCEL_TOKEN']) {
         if (k in saved) process.env[k] = saved[k]
@@ -155,58 +156,69 @@ describe('daemon end to end (mock agent)', () => {
   })
 }, 60_000)
 
-describe('daemon end to end: verification pass', () => {
-  /** A board in a temp dir that outlives the daemons started on it (an in-process "restart"). */
-  function sharedBoard() {
-    const dir = tempDir()
-    const backend = local({ dir: join(dir, 'board') })
-    const team: Board = board({ backend })
-    const keepAlive = setInterval(() => {}, 1000)
-    const daemons: Daemon[] = []
-    cleanup.push(async () => {
-      for (const d of daemons) await d.stop()
-      clearInterval(keepAlive)
-      await backend.close()
+/** A board in a temp dir that outlives the daemons started on it (an in-process "restart"). */
+function sharedBoard() {
+  const dir = tempDir()
+  const backend = local({ dir: join(dir, 'board') })
+  const team: Board = board({ backend })
+  const keepAlive = setInterval(() => {}, 1000)
+  const daemons: Daemon[] = []
+  cleanup.push(async () => {
+    for (const d of daemons) await d.stop()
+    clearInterval(keepAlive)
+    await backend.close()
+  })
+  const start = async (opts: Partial<DaemonOptions> & { mode?: MockMode; team?: Board; config?: TestConfigOptions } = {}) => {
+    const { mode, team: t, config, ...rest } = opts
+    const d = new Daemon(parseConfig(testConfig(dir, { ...(mode ? { mode } : {}), ...config })), {
+      log: silentLogger,
+      board: { team: t ?? team, close: async () => {} },
+      cancelGraceMs: 500,
+      retry: { initialMs: 50, maxMs: 200 },
+      ...rest,
     })
-    const start = async (opts: Partial<DaemonOptions> & { mode?: MockMode; team?: Board } = {}) => {
-      const { mode, team: t, ...rest } = opts
-      const d = new Daemon(parseConfig(testConfig(dir, mode ? { mode } : {})), {
-        log: silentLogger,
-        board: { team: t ?? team, close: async () => {} },
-        cancelGraceMs: 500,
-        retry: { initialMs: 50, maxMs: 200 },
-        ...rest,
-      })
-      daemons.push(d)
-      await d.start()
-      return d
-    }
-    return { dir, team, owner: team.as('owner'), start }
+    daemons.push(d)
+    await d.start()
+    return d
   }
+  return { dir, team, owner: team.as('owner'), start }
+}
 
-  it('a session that fails to open is not retried in a loop: the item waits until it changes', async () => {
-    const { team, owner, start } = sharedBoard()
+describe('daemon end to end: verification pass', () => {
+  // Was "not retried in a loop: the item waits until it changes". A harness that cannot open a
+  // session is now an outage (code review, item 1): the item stays unread, the agent backs off,
+  // the owner gets one notice, and the item is answered once the harness works again.
+  it('a session that fails to open: items stay unread, one notice, backoff, answered once it opens', async () => {
+    const { dir, team, owner, start } = sharedBoard()
     let opens = 0
-    const broken: HarnessDriver = {
-      id: 'broken',
+    let broken = true
+    const real = new AcpDriver({ id: 'mock', contextFile: 'CLAUDE.md', command: process.execPath, args: mockArgs(dir), log: silentLogger })
+    const flaky: HarnessDriver = {
+      id: 'flaky',
       contextFile: 'CLAUDE.md',
       checkLogin: async () => 'unknown',
-      open: async () => {
+      open: async (req) => {
         opens++
-        throw new Error('harness would not start')
+        if (broken) throw new Error('harness would not start')
+        return real.open(req)
       },
     }
-    await start({ driver: () => broken })
+    await start({ driver: () => flaky, outageRetry: { initialMs: 300, maxMs: 600 } })
     const root = await owner.post('assistant/chat', 'anyone?')
-    await waitFor(() => opens === 1, 'first open')
-    await new Promise((r) => setTimeout(r, 1500))
-    expect(opens).toBe(1)
+    await waitFor(() => opens >= 3, 'retries with backoff')
     expect(await unreadCount(team, 'assistant')).toBe(1)
-    expect((await runRecords(team, 'assistant')).map((l) => l['agentd.status'])).toEqual(['running'])
-    await owner.reply(root.id, 'hello?') // the item changes: one more try
-    await waitFor(() => opens === 2, 'second open')
-    await new Promise((r) => setTimeout(r, 1000))
-    expect(opens).toBe(2)
+    expect(await notices(team)).toHaveLength(1)
+    expect((await notices(team))[0]!.text).toMatch(/can't run right now: its harness could not start/)
+    broken = false
+    await waitFor(async () => (await repliesBy(team, root.id, AGENT)).length === 1, 'answered after recovery')
+    await waitFor(async () => (await unreadCount(team, 'assistant')) === 0, 'read')
+    const statusesNow = async () => (await runRecords(team, 'assistant')).map((l) => `${l['agentd.status']}:${l['agentd.reason'] ?? ''}`)
+    await waitFor(async () => (await statusesNow()).includes('sent:'), 'record sent')
+    const statuses = await statusesNow()
+    expect(statuses.filter((x) => x === 'failed:harness').length).toBeGreaterThanOrEqual(2)
+    const n = await notices(team)
+    expect(n).toHaveLength(1)
+    await waitFor(async () => (await team.thread(n[0]!.id)).replies.some((m) => /running again/.test(m.text)), 'recovery notice')
   })
 
   it('a run settled just before a stop, but not yet marked, is only marked on restart (no second prompt)', async () => {
@@ -326,6 +338,207 @@ require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify([pro
     })
   }
 }, 60_000)
+
+describe('daemon end to end: code review', () => {
+  const outageRetry = { initialMs: 300, maxMs: 1200 }
+
+  it('a usage limit leaves the message unread, posts one notice, and it is answered on the same session once the limit lifts', async () => {
+    const { dir, team, owner, start } = sharedBoard()
+    await start({ config: { flags: ['--fail', 'quota', '--fail-file', failFileOf(dir)] }, outageRetry })
+    const root = await owner.post('assistant/chat', 'first')
+    await waitFor(async () => (await repliesBy(team, root.id, AGENT)).length === 1, 'first reply')
+    await waitFor(async () => (await unreadCount(team, 'assistant')) === 0, 'read')
+    writeFileSync(failFileOf(dir), '')
+    await owner.reply(root.id, 'second, during the limit')
+    await waitFor(() => mockLog(dir).filter((e) => e.event === 'failing').length >= 2, 'failed twice')
+    expect(await unreadCount(team, 'assistant')).toBe(1)
+    expect(await repliesBy(team, root.id, AGENT)).toHaveLength(1)
+    expect(await notices(team)).toHaveLength(1)
+    expect((await notices(team))[0]!.text).toMatch(/usage or rate limit/)
+    const failed = (await runRecords(team, 'assistant')).filter((l) => l['agentd.status'] === 'failed')
+    expect(failed.every((l) => l['agentd.reason'] === 'limit')).toBe(true)
+    rmSync(failFileOf(dir))
+    await waitFor(async () => (await repliesBy(team, root.id, AGENT)).length === 2, 'answered after the limit')
+    await waitFor(async () => (await unreadCount(team, 'assistant')) === 0, 'read')
+    expect((await repliesBy(team, root.id, AGENT)).map((m) => m.text)).toEqual(['ack: first', 'ack: second, during the limit'])
+    expect(await notices(team)).toHaveLength(1)
+    // A limit is not the session's fault: the thread keeps its session.
+    const prompts = mockLog(dir).filter((e) => e.event === 'prompt')
+    expect(new Set(prompts.map((e) => e.sessionId)).size).toBe(1)
+    expect(mockLog(dir).filter((e) => e.event === 'new')).toHaveLength(1)
+  })
+
+  it('a login error is an outage too (auth), and rate_limit and overloaded error kinds are limits', async () => {
+    const { dir, team, owner, start } = sharedBoard()
+    writeFileSync(failFileOf(dir), '')
+    await start({ config: { flags: ['--fail', 'auth', '--fail-file', failFileOf(dir)] }, outageRetry })
+    await owner.post('assistant/chat', 'hello?')
+    await waitFor(async () => (await notices(team)).length === 1, 'notice')
+    expect((await notices(team))[0]!.text).toMatch(/not logged in/)
+    expect(await unreadCount(team, 'assistant')).toBe(1)
+    expect((await runRecords(team, 'assistant')).some((l) => l['agentd.reason'] === 'auth')).toBe(true)
+    rmSync(failFileOf(dir))
+    await waitFor(async () => (await unreadCount(team, 'assistant')) === 0, 'answered after login')
+  })
+
+  it('a run that fails with an ordinary error is settled failed (read) and the thread starts a new session', async () => {
+    const { dir, team, owner, start } = sharedBoard()
+    await start({ config: { flags: ['--fail', 'invalid_request', '--fail-file', failFileOf(dir)] }, outageRetry })
+    const root = await owner.post('assistant/chat', 'one')
+    await waitFor(async () => (await repliesBy(team, root.id, AGENT)).length === 1, 'reply')
+    writeFileSync(failFileOf(dir), '')
+    await owner.reply(root.id, 'two')
+    await waitFor(async () => (await runRecords(team, 'assistant')).some((l) => l['agentd.reason'] === 'error'), 'failed record')
+    await waitFor(async () => (await unreadCount(team, 'assistant')) === 0, 'read')
+    expect(await notices(team)).toHaveLength(0)
+    rmSync(failFileOf(dir))
+    await owner.reply(root.id, 'three')
+    await waitFor(async () => (await repliesBy(team, root.id, AGENT)).length === 2, 'reply on a new session')
+    const prompts = mockLog(dir).filter((e) => e.event === 'prompt')
+    expect(prompts).toHaveLength(3)
+    expect(prompts[1]!.sessionId).toBe(prompts[0]!.sessionId)
+    expect(prompts[2]!.sessionId).not.toBe(prompts[0]!.sessionId)
+  })
+
+  it('a harness that dies mid-turn after replying: an outage; on recovery the repeated run does not reply twice', async () => {
+    const { dir, team, owner, start } = sharedBoard()
+    writeFileSync(failFileOf(dir), '')
+    await start({ mode: 'crash', config: { flags: ['--fail-file', failFileOf(dir)] }, outageRetry })
+    const root = await owner.post('assistant/chat', 'crash after this')
+    await waitFor(() => mockLog(dir).some((e) => e.event === 'crashing'), 'crashed')
+    await waitFor(async () => (await notices(team)).length === 1, 'notice')
+    expect(await unreadCount(team, 'assistant')).toBe(1)
+    expect((await notices(team))[0]!.text).toMatch(/harness could not start or stopped responding/)
+    rmSync(failFileOf(dir))
+    await waitFor(async () => (await unreadCount(team, 'assistant')) === 0, 'read after recovery')
+    await waitFor(async () => (await runRecords(team, 'assistant')).some((l) => l['agentd.status'] === 'sent'), 'sent')
+    expect((await repliesBy(team, root.id, AGENT)).map((m) => m.text)).toEqual(['ack: crash after this'])
+  })
+
+  it('a session that started without its board server is an outage, not a quiet silent run', async () => {
+    const { team, owner, start } = sharedBoard()
+    await start({ mode: 'no-mcp', outageRetry })
+    await owner.post('assistant/chat', 'can you hear me?')
+    await waitFor(async () => (await notices(team)).length === 1, 'notice')
+    expect(await unreadCount(team, 'assistant')).toBe(1)
+    expect((await runRecords(team, 'assistant')).every((l) => l['agentd.status'] !== 'silent')).toBe(true)
+    expect((await runRecords(team, 'assistant')).some((l) => l['agentd.reason'] === 'harness')).toBe(true)
+  })
+
+  for (const [mode, expected] of [
+    ['refusal', 'failed:stop:refusal'],
+    ['max_tokens', 'failed:stop:max_tokens'],
+    ['no-tool', 'silent:no-tool-call'],
+  ] as const) {
+    it(`a turn that ends with ${mode} and sends nothing is recorded as ${expected}, and read`, async () => {
+      const lines: string[] = []
+      const log = createLogger({}, { level: 'warn', write: (l) => lines.push(l) })
+      const { team, owner, start } = sharedBoard()
+      await start({ mode, log })
+      await owner.post('assistant/chat', 'hm')
+      await waitFor(async () => (await runRecords(team, 'assistant')).some((l) => l['agentd.status'] !== 'running'), 'settled')
+      const r = (await runRecords(team, 'assistant'))[0]!
+      expect(`${r['agentd.status']}:${r['agentd.reason']}`).toBe(expected)
+      await waitFor(async () => (await unreadCount(team, 'assistant')) === 0, 'read')
+      await waitFor(() => lines.some((l) => /run settled without an answer/.test(l)), 'warning logged')
+      expect(await notices(team)).toHaveLength(0)
+    })
+  }
+
+  it('markdown bullets and "-5" reach the board; help is not a send; info logs carry no tool titles', async () => {
+    const lines: string[] = []
+    const log = createLogger({}, { level: 'info', write: (l) => lines.push(l) })
+    const { dir, team, owner, start } = sharedBoard()
+    await start({ mode: 'dash', log })
+    const root = await owner.post('assistant/chat', 'list please')
+    await waitFor(async () => (await runRecords(team, 'assistant')).some((l) => l['agentd.status'] === 'sent'), 'sent')
+    expect((await repliesBy(team, root.id, AGENT)).map((m) => m.text)).toEqual(['- one\n- two', '-5'])
+    const help = mockLog(dir).find((e) => e.event === 'tool' && e.args?.includes('--help'))!
+    expect(help.isError).toBe(false)
+    const outcome = (await team.channel('assistant/runs').messages()).messages.find((m) => m.blocks.some((b) => b.data.status === 'sent'))
+    expect(outcome?.blocks[0]?.data.sends).toBe(2)
+    // Permission requests and tool calls are logged by kind; the title (a shell command) is not.
+    expect(lines.some((l) => /permission auto-approved/.test(l) && /"kind":"switch_mode"/.test(l) && /"tool":"ExitPlanMode"/.test(l))).toBe(true)
+    expect(lines.join('\n')).not.toMatch(/rm -rf|token=abc|Ready to code/)
+    // The session was put in bypassPermissions mode, then closed with session/close.
+    expect(mockLog(dir).find((e) => e.event === 'set_mode')).toMatchObject({ modeId: 'bypassPermissions' })
+    await waitFor(() => mockLog(dir).filter((e) => e.event === 'close').length === 1, 'session/close')
+  })
+
+  it('two agents each answer in their own channel, as themselves', async () => {
+    const { team, owner, start } = sharedBoard()
+    await start({ config: { agents: ['alpha', 'beta'] } })
+    const a = await owner.post('alpha/chat', 'to alpha')
+    const b = await owner.post('beta/chat', 'to beta')
+    await waitFor(async () => (await repliesBy(team, a.id, 'board:client:alpha')).length === 1, 'alpha reply')
+    await waitFor(async () => (await repliesBy(team, b.id, 'board:client:beta')).length === 1, 'beta reply')
+    expect((await team.thread(a.id)).replies.map((m) => m.by.actor)).toEqual(['board:client:alpha'])
+    expect((await team.thread(b.id)).replies.map((m) => m.by.actor)).toEqual(['board:client:beta'])
+  })
+
+  it('an interrupted record does not count as settled: the batch runs', async () => {
+    const { team, owner, start } = sharedBoard()
+    await team.createChannel('assistant/runs')
+    await registerSchemas(team)
+    await prepareAgent(team, 'assistant')
+    const root = await owner.post('assistant/chat', 'was interrupted')
+    const records = new RunRecords(team.as('assistant'), 'assistant/runs', 'assistant')
+    const r = await records.start({ key: runKey('assistant', root.id, [root.id]), thread: root.id, items: [root.id] })
+    await records.settle(r, { status: 'interrupted', sends: 0, reason: 'superseded' })
+    await start()
+    await waitFor(async () => (await repliesBy(team, root.id, AGENT)).length === 1, 'reply')
+  })
+
+  it('a transient board error in reconcile keeps the record running (the run repeats after the restart)', async () => {
+    const { dir, team, owner, start } = sharedBoard()
+    const d1 = await start({ mode: 'hang' })
+    const root = await owner.post('assistant/chat', 'reconcile me')
+    await waitFor(() => mockLog(dir).some((e) => e.event === 'hanging'), 'hanging')
+    await d1.stop()
+    let failures = 1
+    const bind = (o: object, v: unknown) => (typeof v === 'function' ? v.bind(o) : v)
+    const flaky = new Proxy(team, {
+      get(t, p) {
+        if (p !== 'as') return bind(t, Reflect.get(t, p))
+        return (name: string, opts?: object) => {
+          const h = t.as(name, opts as never)
+          if (opts) return h
+          return new Proxy(h, {
+            get(h2, p2) {
+              if (p2 !== 'inbox') return bind(h2, Reflect.get(h2, p2))
+              return new Proxy(h2.inbox, {
+                get(i, p3) {
+                  if (p3 === 'mark' && failures > 0)
+                    return async () => {
+                      failures--
+                      throw new Error('board unavailable')
+                    }
+                  return bind(i, Reflect.get(i, p3))
+                },
+              })
+            },
+          })
+        }
+      },
+    })
+    await start({ team: flaky, mode: 'reply' })
+    await waitFor(async () => (await repliesBy(team, root.id, AGENT)).length === 1, 'repeated run replies')
+    expect((await runRecords(team, 'assistant')).some((l) => l['agentd.status'] === 'interrupted')).toBe(false)
+  })
+}, 90_000)
+
+function failFileOf(dir: string): string {
+  return join(dir, 'fail-now')
+}
+
+function mockArgs(dir: string, mode: MockMode = 'reply', flags: string[] = []): string[] {
+  return [MOCK_AGENT, '--state', join(dir, 'mock-state.json'), '--log', join(dir, 'mock.log'), '--mode', mode, ...flags]
+}
+
+/** The daemon's outage notices in `<agent>/chat`. */
+async function notices(team: Board, agent = 'assistant') {
+  return (await team.channel(`${agent}/chat`).messages()).messages.filter((m) => m.text.startsWith(`agentd: ${agent} can't run`))
+}
 
 function alive(pid: number): boolean {
   try {

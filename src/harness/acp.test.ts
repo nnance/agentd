@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { tempDir } from '../../test/helpers.ts'
@@ -15,7 +15,21 @@ const driver = new AcpDriver({
   args: [mock, '--state', join(dir, 'state.json'), '--log', join(dir, 'mock.log'), '--mode', 'silent'],
   log: silentLogger,
 })
-const events = () => readFileSync(join(dir, 'mock.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { event: string; pid: number; sessionId?: string; systemPrompt?: string })
+type Ev = { event: string; pid: number; sessionId?: string; systemPrompt?: string; modeId?: string; outcome?: unknown; meta?: unknown; env?: Record<string, unknown> }
+const events = (file = join(dir, 'mock.log')) => readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as Ev)
+/** A driver on the mock with its own log, and extra mock flags. */
+const mockDriver = (name: string, flags: string[] = [], extra: Partial<ConstructorParameters<typeof AcpDriver>[0]> = {}) => {
+  const log = join(dir, `${name}.log`)
+  const d = new AcpDriver({
+    id: 'mock',
+    contextFile: 'CLAUDE.md',
+    command: process.execPath,
+    args: [mock, '--state', join(dir, 'state.json'), '--log', log, ...flags],
+    log: silentLogger,
+    ...extra,
+  })
+  return { d, events: () => events(log) }
+}
 const req = (sessionId?: string): OpenRequest => ({ cwd: dir, systemPrompt: 'be brief', mcpServers: [], onUpdate() {}, onPermission: async (r) => allowAll(r), ...(sessionId ? { sessionId } : {}) })
 const alive = (pid: number) => {
   try {
@@ -34,8 +48,13 @@ describe('AcpDriver (mock agent)', () => {
     expect(await s.prompt('no thread here')).toEqual({ stopReason: 'end_turn' })
     expect(updates).toContain('agent_message_chunk')
     expect(events().find((e) => e.event === 'permission')).toMatchObject({ outcome: { outcome: 'selected', optionId: 'allow' } })
+    // Leaving plan mode: the bypass option, never "manually approve edits".
+    expect(events().find((e) => e.event === 'plan-permission')).toMatchObject({ outcome: { outcome: 'selected', optionId: 'exit-plan-bypass' } })
+    expect(updates).toEqual(expect.arrayContaining(['tool_call', 'plan', 'usage_update', 'current_mode_update']))
+    expect(s.mode).toBe('acceptEdits')
     await s.close()
     await s.close()
+    expect(events().filter((e) => e.event === 'close').map((e) => e.sessionId)).toEqual([s.sessionId])
     const started = events().find((e) => e.event === 'new')!
     expect(started.systemPrompt).toBe('be brief')
     expect(alive(started.pid)).toBe(false)
@@ -55,6 +74,70 @@ describe('AcpDriver (mock agent)', () => {
 
   it('reports an unknown login state when the agent advertises no auth status', async () => {
     expect(await driver.checkLogin()).toBe('unknown')
+  })
+
+  it('reads the login state from auth/status when advertised', async () => {
+    expect(await mockDriver('auth-out', ['--auth', 'unauthenticated']).d.checkLogin()).toBe('login_required')
+    expect(await mockDriver('auth-in', ['--auth', 'authenticated']).d.checkLogin()).toBe('ok')
+    expect(await mockDriver('auth-unk', ['--auth', 'unknown']).d.checkLogin()).toBe('unknown')
+  })
+
+  it('sets the permission mode after opening, and falls back to the default mode when it is not offered', async () => {
+    const ok = mockDriver('mode-ok')
+    const a = await ok.d.open({ ...req(), permissionMode: 'bypassPermissions' })
+    expect(a.mode).toBe('bypassPermissions')
+    await a.close()
+    expect(ok.events().find((e) => e.event === 'set_mode')).toMatchObject({ modeId: 'bypassPermissions', sessionId: a.sessionId })
+    const warnings: unknown[] = []
+    const log = { ...silentLogger, warn: (msg: string, f?: unknown) => warnings.push({ msg, f }), child: () => log }
+    const root = mockDriver('mode-root', ['--no-bypass'], { log })
+    const b = await root.d.open({ ...req(), permissionMode: 'bypassPermissions' })
+    expect(b.mode).toBe('default')
+    expect(await b.prompt('no thread')).toEqual({ stopReason: 'end_turn' })
+    await b.close()
+    expect(root.events().some((e) => e.event === 'set_mode')).toBe(false)
+    expect(warnings).toEqual([expect.objectContaining({ msg: expect.stringMatching(/permission mode not available/) })])
+    // The responder still answers, so the turn goes through.
+    expect(root.events().find((e) => e.event === 'permission')).toMatchObject({ outcome: { outcome: 'selected' } })
+  })
+
+  it('answers permission requests after a cancel with cancelled', async () => {
+    const h = mockDriver('cancel', ['--mode', 'hang'])
+    const s = await h.d.open(req())
+    const turn = s.prompt('Thread: #1')
+    for (let i = 0; i < 100 && !h.events().some((e) => e.event === 'hanging'); i++) await new Promise((r) => setTimeout(r, 20))
+    await s.cancel()
+    expect(await turn).toEqual({ stopReason: 'cancelled' })
+    await s.close()
+    expect(h.events().find((e) => e.event === 'late-permission')).toMatchObject({ outcome: { outcome: 'cancelled' } })
+  })
+
+  it('passes the harness env and session _meta, strips nesting variables, and keeps stderr in a log file', async () => {
+    const logFile = join(dir, 'logs', 'harness.log')
+    const saved = process.env.CLAUDECODE
+    process.env.CLAUDECODE = '1'
+    try {
+      const h = mockDriver('meta', [], {
+        extraEnv: { AGENTD_TEST_EXTRA: 'yes' },
+        sessionMeta: { claudeCode: { options: { settingSources: ['project'] } } },
+        logFile,
+        logMaxBytes: 200,
+        args: ['-e', "process.stderr.write('x'.repeat(300) + '\\n'); process.exit(1)"],
+      })
+      await expect(h.d.open(req())).rejects.toThrow()
+      await expect(h.d.open(req())).rejects.toThrow()
+      expect(existsSync(logFile)).toBe(true)
+      expect(existsSync(`${logFile}.1`)).toBe(true)
+      expect(readFileSync(`${logFile}.1`, 'utf8')).toMatch(/started: mock[\s\S]*xxxx/)
+      const m = mockDriver('meta2', [], { extraEnv: { AGENTD_TEST_EXTRA: 'yes' }, sessionMeta: { claudeCode: { options: { settingSources: ['project'] } } } })
+      const s = await m.d.open(req())
+      await s.close()
+      expect(m.events().find((e) => e.event === 'start')!.env).toMatchObject({ claudecode: false, extra: 'yes' })
+      expect(m.events().find((e) => e.event === 'new')!.meta).toEqual({ claudeCode: { options: { settingSources: ['project'] } } })
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDECODE
+      else process.env.CLAUDECODE = saved
+    }
   })
 
   it('fails to open when the command does not exist', async () => {

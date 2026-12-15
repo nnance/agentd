@@ -1,9 +1,15 @@
-// An agent's home folder: the harness session's working directory, with its context file.
+// An agent's folders: its home (the harness session's working directory, with its context file)
+// and, next to it, agentd's logs for the agent.
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 export function agentHome(root: string, agent: string): string {
   return join(root, 'agents', agent, 'home')
+}
+
+/** The harness's stderr, kept per agent: `<root>/agents/<agent>/logs/harness.log` (and `.1`). */
+export function harnessLogFile(root: string, agent: string): string {
+  return join(root, 'agents', agent, 'logs', 'harness.log')
 }
 
 /** Creates the home and (re)writes the context file from the agent's instructions. */

@@ -1,15 +1,16 @@
 // The daemon: one board, one toolkit server, and one supervised inbox worker per agent.
 import type { Board } from '@vercel/board'
-import { openBoard, prepareAgent, registerSchemas, type OpenBoard } from './board/gateway.ts'
+import { openBoard, prepareAgent, registerSchemas, type AgentProfile, type OpenBoard } from './board/gateway.ts'
 import { agentSettings, type AgentdConfig } from './config/index.ts'
+import { describeCategory } from './harness/errors.ts'
 import { createDriver } from './harness/index.ts'
-import { prepareHome } from './harness/home.ts'
+import { harnessLogFile, prepareHome } from './harness/home.ts'
 import type { HarnessDriver } from './harness/types.ts'
 import { InboxLoop } from './ingest/loop.ts'
 import { createLogger, errorText, type Logger } from './log.ts'
 import { systemPrompt } from './runs/prompt.ts'
 import { RunRecords } from './runs/records.ts'
-import { Runner, type RunnerOptions } from './runs/runner.ts'
+import { Runner, type RunnerOptions, type RunResult } from './runs/runner.ts'
 import { Toolkit } from './toolkit/server.ts'
 
 export interface DaemonOptions {
@@ -22,6 +23,8 @@ export interface DaemonOptions {
   board?: OpenBoard
   /** Backoff between restarts of an agent's loop after an error. Default 1 s doubling to 60 s. */
   retry?: { initialMs: number; maxMs: number }
+  /** Backoff while an agent cannot run (auth, limit, harness). Default 30 s doubling to 15 min. */
+  outageRetry?: { initialMs: number; maxMs: number }
   /** Test hook passed to each run (see `RunnerOptions.checkpoint`). */
   checkpoint?: RunnerOptions['checkpoint']
 }
@@ -37,6 +40,8 @@ export class Daemon {
   private board: OpenBoard | undefined
   private toolkit: Toolkit | undefined
   private workers: Promise<void>[] = []
+  /** Login checks still running; `stop()` waits for them. */
+  private checks: Promise<void>[] = []
   private starting: Promise<void> | undefined
 
   constructor(config: AgentdConfig, options: DaemonOptions = {}) {
@@ -92,8 +97,10 @@ export class Daemon {
     const signal = this.abort.signal
     const s = agentSettings(config, name)
     const log = this.log.child({ agent: name })
-    const driver = this.opts.driver?.(name) ?? createDriver(s.harnessId, s.harness, log)
+    const driver = this.opts.driver?.(name) ?? createDriver(s.harnessId, s.harness, log, { logFile: harnessLogFile(config.home, name) })
+    this.checks.push(this.checkLogin(driver, log))
     const { initialMs, maxMs } = this.opts.retry ?? { initialMs: 1000, maxMs: 60_000 }
+    const outage = new Outage(name, this.opts.outageRetry ?? { initialMs: 30_000, maxMs: 15 * 60_000 }, log)
     let backoff = initialMs
     while (!signal.aborted) {
       try {
@@ -108,6 +115,7 @@ export class Daemon {
           toolkit: this.toolkit!,
           home,
           limits: s.limits,
+          permissionMode: s.permissionMode,
           log,
           systemPrompt: systemPrompt({ agent: name, owner: config.owner.actor, timezone: config.owner.timezone, contextFile: driver.contextFile }),
           ...(this.opts.cancelGraceMs !== undefined ? { cancelGraceMs: this.opts.cancelGraceMs } : {}),
@@ -122,7 +130,7 @@ export class Daemon {
             backoff = initialMs
             firstAttempt()
           },
-          onItem: async (item, sig) => void (await runner.run(item, sig)),
+          onItem: async (item, sig) => outage.after(await runner.run(item, sig), profile, sig),
         })
         await loop.run(signal)
         return
@@ -132,8 +140,25 @@ export class Daemon {
         log.error('agent loop failed; restarting', { error: errorText(e), retryInMs: backoff })
         await sleep(backoff, signal)
         backoff = Math.min(backoff * 2, maxMs)
-        if (config.board.url && !this.opts.board && !signal.aborted) this.board = openBoard(config.board)
+        if (config.board.url && !this.opts.board && !signal.aborted) {
+          // A restarted `vb serve` has a new token: a new client reads it.
+          const old = this.board
+          this.board = openBoard(config.board)
+          await old?.close().catch(() => {})
+        }
       }
+    }
+  }
+
+  /** Logs the harness's login state once at startup, without prompting it. */
+  private async checkLogin(driver: HarnessDriver, log: Logger): Promise<void> {
+    try {
+      const state = await driver.checkLogin(this.abort.signal)
+      if (state === 'login_required')
+        log.error('the harness is not logged in: runs will fail until you log in (see README, "Log in")', { harness: driver.id })
+      else log.info('harness login checked', { harness: driver.id, state })
+    } catch (e) {
+      log.warn('could not check the harness login', { harness: driver.id, error: errorText(e) })
     }
   }
 
@@ -143,6 +168,7 @@ export class Daemon {
     this.abort.abort()
     await this.starting?.catch(() => {})
     await Promise.all(this.workers)
+    await Promise.all(this.checks)
     await this.toolkit?.stop()
     if (!this.opts.board) await this.board?.close()
     this.log.info('stopped')
@@ -162,24 +188,81 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /**
+ * While an agent cannot run (auth, limit, harness): back off, exponentially up to a cap, before
+ * the next run, and tell the owner once per outage, in `<agent>/chat`. The notice comes from the
+ * daemon (the agent's profile, not the model), with an idempotent ID, and says only the category.
+ */
+class Outage {
+  private readonly agent: string
+  private readonly retry: { initialMs: number; maxMs: number }
+  private readonly log: Logger
+  private current: { category: string; backoffMs: number; notice: string | undefined } | undefined
+
+  constructor(agent: string, retry: { initialMs: number; maxMs: number }, log: Logger) {
+    this.agent = agent
+    this.retry = retry
+    this.log = log
+  }
+
+  async after(r: RunResult, profile: AgentProfile, signal: AbortSignal): Promise<void> {
+    if (r.status === 'unavailable') {
+      const o = (this.current ??= { category: r.category, backoffMs: this.retry.initialMs, notice: undefined })
+      o.category = r.category
+      if (!o.notice) o.notice = await this.notify(profile, r.category, r.key)
+      const wait = o.backoffMs
+      o.backoffMs = Math.min(o.backoffMs * 2, this.retry.maxMs)
+      this.log.warn('agent cannot run; backing off', { category: r.category, retryInMs: wait })
+      await sleep(wait, signal)
+      return
+    }
+    if (r.status === 'sent' || r.status === 'silent' || r.status === 'failed') {
+      const o = this.current
+      if (!o) return
+      this.current = undefined
+      this.log.info('agent can run again', { category: o.category })
+      if (o.notice) {
+        await profile.handle
+          .reply(o.notice, { id: `${o.notice}-over`, text: `agentd: ${this.agent} is running again; messages that waited are being answered.` })
+          .catch((e: unknown) => this.log.warn('could not post the recovery notice', { error: errorText(e) }))
+      }
+    }
+  }
+
+  /** The outage notice's message ID, or undefined if it could not be posted (tried again next time). */
+  private async notify(profile: AgentProfile, category: 'auth' | 'limit' | 'harness', key: string): Promise<string | undefined> {
+    try {
+      const m = await profile.handle.post(profile.channels.chat, {
+        // The same failing batch after a restart gets the same notice, not a second one.
+        id: `agentd-outage-${key.slice(0, 16)}`,
+        text: `agentd: ${this.agent} can't run right now: ${describeCategory(category)}. Messages to it stay unread and will be answered when it can run again; agentd keeps retrying.`,
+      })
+      return m.id
+    } catch (e) {
+      this.log.warn('could not post the outage notice', { error: errorText(e) })
+      return undefined
+    }
+  }
+}
+
+/**
  * At startup, a `running` record is a run a crash or a shutdown interrupted. Its thread may read
  * as read even so: the agent's own reply marks the thread read up to it (board behaviour, checked
- * in Phase 1). Mark the run's first message unread again so the run repeats. One bad record (a
- * message that no longer exists, say) is logged and closed; it never stops the agent.
+ * in Phase 1). Mark the run's first message unread again so the run repeats. A record that can
+ * never repeat (no items, or its message is gone) is closed as `interrupted`; any other error is
+ * the board's and is thrown, so the loop restarts after a backoff with the record still running.
  */
 async function reconcile(handle: Board, records: RunRecords, log: Logger): Promise<void> {
   for (const r of await records.running()) {
     const fields = { run: r.key.slice(0, 12), thread: r.thread }
+    const first = r.items[0]
     try {
-      const first = r.items[0]
       if (!first) throw new Error('the record lists no items')
       await handle.inbox.mark(first, { unread: true })
       log.info('interrupted run will repeat', fields)
     } catch (e) {
+      if (first && (e as { code?: unknown }).code !== 'message_not_found') throw e
       log.warn('interrupted run cannot repeat; closing it', { ...fields, error: errorText(e) })
-      await records.settle(r, { status: 'interrupted', sends: 0, error: errorText(e) }).catch((e2: unknown) => {
-        log.warn('could not close the run record', { ...fields, error: errorText(e2) })
-      })
+      await records.settle(r, { status: 'interrupted', sends: 0, reason: 'gone', error: errorText(e, 200) })
     }
   }
 }

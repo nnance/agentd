@@ -21,20 +21,45 @@ export function removeTempDirs(): void {
   for (const d of created.splice(0)) rmSync(d, { recursive: true, force: true })
 }
 
-export type MockMode = 'reply' | 'silent' | 'hang' | 'reply-then-hang' | 'impersonate' | 'spam' | 'slow'
+export type MockMode =
+  | 'reply'
+  | 'silent'
+  | 'hang'
+  | 'reply-then-hang'
+  | 'impersonate'
+  | 'spam'
+  | 'slow'
+  | 'dash'
+  | 'refusal'
+  | 'max_tokens'
+  | 'no-mcp'
+  | 'no-tool'
+  | 'crash'
 
-export function testConfig(dir: string, opts: { mode?: MockMode; runMinutes?: number; sendsPerRun?: number; debounceMs?: number } = {}): AgentdConfigInput {
+export interface TestConfigOptions {
+  mode?: MockMode
+  runMinutes?: number
+  sendsPerRun?: number
+  debounceMs?: number
+  /** More mock flags, e.g. ['--fail', 'quota', '--fail-file', path]. */
+  flags?: string[]
+  /** Agent names (default: just `assistant`). */
+  agents?: string[]
+  board?: { name: string; dir?: string; url?: string }
+}
+
+export function testConfig(dir: string, opts: TestConfigOptions = {}): AgentdConfigInput {
   return {
-    board: { name: 'test', dir: join(dir, 'board') },
+    board: opts.board ?? { name: 'test', dir: join(dir, 'board') },
     owner: { actor: 'owner', timezone: 'UTC' },
     harnesses: {
       'claude-code': {
         command: process.execPath,
-        args: [MOCK_AGENT, '--state', join(dir, 'mock-state.json'), '--log', join(dir, 'mock.log'), '--mode', opts.mode ?? 'reply'],
+        args: [MOCK_AGENT, '--state', join(dir, 'mock-state.json'), '--log', join(dir, 'mock.log'), '--mode', opts.mode ?? 'reply', ...(opts.flags ?? [])],
       },
     },
     defaults: { harness: 'claude-code', limits: { runMinutes: opts.runMinutes ?? 1, sendsPerRun: opts.sendsPerRun ?? 5 } },
-    agents: { assistant: { instructions: 'You are a helpful test assistant.' } },
+    agents: Object.fromEntries((opts.agents ?? ['assistant']).map((a) => [a, { instructions: `You are ${a}, a helpful test agent.` }])),
     home: join(dir, 'agentd-home'),
     debounceMs: opts.debounceMs ?? 0,
   }

@@ -20,6 +20,7 @@ export function openBoard(config: AgentdConfig['board']): OpenBoard {
     return { team: board({ backend }), close: () => backend.close() }
   }
   process.env.BOARD_URL = config.url
+  // An HTTP client: nothing to close (its long-polls end with the daemon's signal).
   return { team: board({ name: config.name }), close: async () => {} }
 }
 
@@ -49,16 +50,16 @@ export interface AgentProfile {
   actor: string
 }
 
-/**
- * Prepares an agent's profile. Order matters (spike S1): the follow must exist before anything is
- * posted for the agent, and the profile must have written once for `@agent` mentions to resolve.
- */
 /** What the model's `board` tool may do: read, post and react in the agent's chat and events channels. */
 export function toolCan(agent: string): Record<string, ('read' | 'post' | 'react')[]> {
   const { chat, events } = channelsOf(agent)
   return { [chat]: ['read', 'post', 'react'], [events]: ['read', 'post', 'react'] }
 }
 
+/**
+ * Prepares an agent's profile. Order matters (spike S1): the follow must exist before anything is
+ * posted for the agent, and the profile must have written once for `@agent` mentions to resolve.
+ */
 export async function prepareAgent(team: Board, agent: string): Promise<AgentProfile> {
   const channels = channelsOf(agent)
   const handle = team.as(agent)

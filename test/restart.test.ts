@@ -2,7 +2,8 @@
 // The test and the daemon open the same local() board folder (SQLite); a post from this process
 // reaches the daemon's inbox.wait within a few seconds (checked in Phase 1).
 import { spawn, type ChildProcess } from 'node:child_process'
-import { writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { board, type Board } from '@vercel/board'
@@ -43,8 +44,10 @@ interface Running {
   exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>
 }
 
-async function startDaemon(config: string): Promise<Running> {
-  const child = spawn(process.execPath, [CLI, 'start', '--config', config], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, AGENTD_LOG_LEVEL: 'info' } })
+async function startDaemon(config: string, env: NodeJS.ProcessEnv = {}): Promise<Running> {
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, AGENTD_LOG_LEVEL: 'info', ...env }
+  for (const [k, v] of Object.entries(env)) if (v === undefined) delete childEnv[k]
+  const child = spawn(process.execPath, [CLI, 'start', '--config', config], { stdio: ['ignore', 'ignore', 'pipe'], env: childEnv })
   children.push(child)
   let err = ''
   child.stderr!.on('data', (d: Buffer) => (err += d.toString()))
@@ -163,4 +166,84 @@ describe('daemon as a child process', () => {
       clearInterval(keepAlive)
     }
   }, 90_000)
+
+  it('an unknown option is a usage error, not a stack trace', async () => {
+    const child = spawn(process.execPath, [CLI, 'start', '--bogus'], { stdio: ['ignore', 'ignore', 'pipe'] })
+    let err = ''
+    child.stderr!.on('data', (d: Buffer) => (err += d.toString()))
+    const code = await new Promise((r) => child.once('exit', r))
+    expect(code).toBe(2)
+    expect(err).toMatch(/^agentd: Unknown option '--bogus'/)
+    expect(err).toContain('usage: agentd')
+    expect(err).not.toMatch(/at .*\.ts:\d+/)
+  })
+
+  it('board.url: a daemon on `vb serve` answers; stderr is JSON lines only', async () => {
+    const dir = tempDir()
+    dirs.push(dir)
+    // vb serve keeps its token under $HOME/.config/board/local: a home of the test's own.
+    const home = join(dir, 'home')
+    mkdirSync(home)
+    const port = await freePort()
+    const serve = spawn(process.execPath, [VB, 'serve', '--dir', join(dir, 'served'), '--port', String(port), '--no-inspect', '--no-open'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, HOME: home },
+    })
+    children.push(serve)
+    const url = `http://127.0.0.1:${port}/api/board`
+    const saved = { url: process.env.BOARD_URL, token: process.env.BOARD_TOKEN }
+    const keepAlive = setInterval(() => {}, 1000)
+    try {
+      const tokenFile = await waitFor(() => {
+        const d = join(home, '.config', 'board', 'local')
+        const f = readdirSync(d).find((n) => n.endsWith('.json'))
+        return f && join(d, f)
+      }, 'vb serve token', 20_000)
+      const path = join(dir, 'agentd.config.ts')
+      writeFileSync(path, `export default ${JSON.stringify(testConfig(dir, { board: { name: 'test', url } }), null, 2)}\n`)
+      const d = await startDaemon(path, { HOME: home, BOARD_URL: undefined, BOARD_TOKEN: undefined })
+      process.env.BOARD_URL = url
+      process.env.BOARD_TOKEN = (JSON.parse(readFileSync(tokenFile, 'utf8')) as { token: string }).token
+      const team = board({ name: 'test' })
+      const root = await team.as('owner').post('assistant/chat', 'over http')
+      // Over vb serve, profiles are the serving user's: by.actor is `local:user:<user>+assistant`.
+      const agentReplies = async () => (await team.thread(root.id)).replies.filter((m) => m.by.profile === 'assistant')
+      await waitFor(async () => (await agentReplies()).length === 1, 'reply over vb serve', 30_000)
+      expect((await agentReplies()).map((m) => m.text)).toEqual(['ack: over http'])
+      d.child.kill('SIGTERM')
+      expect(await d.exited).toEqual({ code: 0, signal: null })
+      const lines = d.stderr().trim().split('\n')
+      expect(lines.filter((l) => !isJson(l))).toEqual([])
+    } finally {
+      clearInterval(keepAlive)
+      for (const [k, v] of [['BOARD_URL', saved.url], ['BOARD_TOKEN', saved.token]] as const) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+      serve.kill('SIGTERM')
+      await new Promise((r) => (serve.exitCode !== null || serve.signalCode !== null ? r(undefined) : serve.once('exit', r)))
+    }
+  }, 90_000)
 })
+
+const VB = join(import.meta.dirname, '..', 'node_modules', '@vercel', 'board', 'dist', 'cli.mjs')
+
+function isJson(line: string): boolean {
+  try {
+    JSON.parse(line)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createServer()
+    srv.once('error', reject)
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address() as { port: number }
+      srv.close(() => resolve(port))
+    })
+  })
+}

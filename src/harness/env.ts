@@ -13,10 +13,28 @@ export const STRIPPED_ENV = [
   'BOARD_URL',
   'BOARD_PROFILE',
   'BOARD_NAME',
+  // Set by a Claude Code that started agentd (from its own terminal, say): the harness would
+  // take itself for a nested session.
+  'CLAUDECODE',
 ] as const
 
-export function harnessEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+/** Prefixes removed too: Claude Code's own session variables (`CLAUDE_CODE_ENTRYPOINT`, …). */
+export const STRIPPED_PREFIXES = ['CLAUDE_CODE_'] as const
+
+/**
+ * Kept despite the prefix: set by the owner on purpose, not by a parent session. The login token
+ * `claude setup-token` prints (how a launchd agent without Keychain access logs in) and the path
+ * of another Claude CLI. Anything else can be put back with the harness's `env`.
+ */
+export const KEPT_ENV = ['CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_EXECUTABLE'] as const
+
+/** The daemon's environment, stripped, then `extra` (the harness's `env` in the config) on top. */
+export function harnessEnv(env: NodeJS.ProcessEnv = process.env, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {}
-  for (const [k, v] of Object.entries(env)) if (v !== undefined && !(STRIPPED_ENV as readonly string[]).includes(k)) out[k] = v
-  return out
+  for (const [k, v] of Object.entries(env)) {
+    if (v === undefined || (STRIPPED_ENV as readonly string[]).includes(k)) continue
+    if (STRIPPED_PREFIXES.some((p) => k.startsWith(p)) && !(KEPT_ENV as readonly string[]).includes(k)) continue
+    out[k] = v
+  }
+  return { ...out, ...extra }
 }

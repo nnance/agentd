@@ -1,6 +1,7 @@
 // A scriptable mock ACP agent (stdio, ACP v1) for agentd's tests. Never calls a model.
 //
-//   node test/mock-agent.ts --state <file> --log <file> [--mode <mode>]
+//   node test/mock-agent.ts --state <file> --log <file> [--mode <mode>] [--fail <kind> --fail-file <file>]
+//                           [--no-bypass] [--auth <state>]
 //
 // Sessions persist in --state so another process can resume or load them. Every event goes to
 // --log as one JSON line, for assertions. On a prompt it finds `Thread: #<id>` in the text, then
@@ -12,6 +13,21 @@
 //   impersonate      try to post with --as owner and --as=owner, then reply
 //   spam             reply three times
 //   slow             read, wait 1.5 s (so a test can post mid-run), then reply
+//   dash             reply with markdown bullets ("- one\n- two") in `text`, and "-5" in args
+//   refusal          read, then end the turn with stopReason refusal (max_tokens: the same)
+//   no-mcp           end the turn without ever contacting the board MCP server
+//   no-tool          contact the MCP server (list tools) but never call the tool
+//   crash            read, reply, then exit mid-turn while --fail-file exists (the harness dies)
+//   hang             also: after the cancel, ask for a permission and log the answer
+//
+// --fail <kind>: while --fail-file exists, each prompt fails before doing anything, as
+// claude-agent-acp does: auth (-32000), quota (-32003), rate_limit / overloaded / invalid_request
+// (-32603 with data.errorKind), crash (the process exits). Delete the file and it recovers.
+// --no-bypass: offer no bypassPermissions mode (as Claude Code does for root).
+// --auth <state>: advertise auth status and answer auth/status with this state.
+//
+// Every prompt also sends tool_call, plan, usage and mode updates, and two permission requests:
+// an ordinary one and one with claude-agent-acp's ExitPlanMode options.
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { Readable, Writable } from 'node:stream'
@@ -20,10 +36,27 @@ import * as acp from '@agentclientprotocol/sdk'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 
-const { values } = parseArgs({ options: { state: { type: 'string' }, log: { type: 'string' }, mode: { type: 'string', default: 'reply' } } })
+const { values } = parseArgs({
+  options: {
+    state: { type: 'string' },
+    log: { type: 'string' },
+    mode: { type: 'string', default: 'reply' },
+    fail: { type: 'string' },
+    'fail-file': { type: 'string' },
+    'no-bypass': { type: 'boolean', default: false },
+    auth: { type: 'string' },
+  },
+})
 const statePath = values.state!
 const logPath = values.log!
 const mode = values.mode!
+const MODES = [
+  { id: 'default', name: 'Default' },
+  { id: 'acceptEdits', name: 'Accept Edits' },
+  { id: 'plan', name: 'Plan Mode' },
+  ...(values['no-bypass'] ? [] : [{ id: 'bypassPermissions', name: 'Bypass Permissions' }]),
+]
+const modeState = () => ({ currentModeId: 'default', availableModes: MODES })
 
 type Store = Record<string, { cwd: string; turns: string[]; systemPrompt: string | null }>
 const load = (): Store => (existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : {})
@@ -35,7 +68,13 @@ const notFound = (id: string) => new acp.RequestError(-32002, `session ${id} not
 
 const servers = new Map<string, acp.McpServer[]>()
 const cancels = new Map<string, AbortController>()
-const env = { anthropic: 'ANTHROPIC_API_KEY' in process.env, boardToken: 'BOARD_TOKEN' in process.env, vercelToken: 'VERCEL_TOKEN' in process.env }
+const env = {
+  anthropic: 'ANTHROPIC_API_KEY' in process.env,
+  boardToken: 'BOARD_TOKEN' in process.env,
+  vercelToken: 'VERCEL_TOKEN' in process.env,
+  claudecode: 'CLAUDECODE' in process.env,
+  extra: process.env.AGENTD_TEST_EXTRA ?? null,
+}
 record('start', { env })
 
 async function boardTool(sessionId: string) {
@@ -44,13 +83,13 @@ async function boardTool(sessionId: string) {
   const headers = Object.fromEntries(s.headers.map((h) => [h.name, h.value]))
   const client = new Client({ name: 'mock-agent', version: '0.0.0' })
   await client.connect(new StreamableHTTPClientTransport(new URL(s.url), { requestInit: { headers } }))
-  const call = async (args: string[]) => {
-    const r = (await client.callTool({ name: 'board', arguments: { args } })) as { content: { type: string; text?: string }[]; isError?: boolean }
-    const text = r.content.map((c) => c.text ?? '').join('')
-    record('tool', { sessionId, args, isError: Boolean(r.isError), text: text.slice(0, 2000) })
-    return { text, isError: Boolean(r.isError) }
+  const call = async (args: string[], text?: string) => {
+    const r = (await client.callTool({ name: 'board', arguments: { args, ...(text !== undefined ? { text } : {}) } })) as { content: { type: string; text?: string }[]; isError?: boolean }
+    const out = r.content.map((c) => c.text ?? '').join('')
+    record('tool', { sessionId, args, ...(text !== undefined ? { textArg: text } : {}), isError: Boolean(r.isError), text: out.slice(0, 2000) })
+    return { text: out, isError: Boolean(r.isError) }
   }
-  return { call, close: () => client.close() }
+  return { call, list: () => client.listTools(), close: () => client.close() }
 }
 
 function untilCancelled(sessionId: string, signal: AbortSignal): Promise<void> {
@@ -62,28 +101,51 @@ function untilCancelled(sessionId: string, signal: AbortSignal): Promise<void> {
   })
 }
 
-async function act(sessionId: string, prompt: string, signal: AbortSignal): Promise<acp.StopReason> {
+async function act(sessionId: string, prompt: string, signal: AbortSignal, client: acp.AgentContext): Promise<acp.StopReason> {
   const thread = /Thread: #(\S+)/.exec(prompt)?.[1]
   if (!thread) return 'end_turn'
   if (mode === 'hang') {
     record('hanging', { sessionId })
     await untilCancelled(sessionId, signal)
+    // A tool that asks after the cancel: the client should answer `cancelled`.
+    const late = await client.request(acp.methods.client.session.requestPermission, {
+      sessionId,
+      toolCall: { toolCallId: 'late', title: 'late', kind: 'execute', status: 'pending' },
+      options: [{ optionId: 'allow-once', name: 'Allow', kind: 'allow_once' }],
+    })
+    record('late-permission', { sessionId, outcome: late.outcome })
     return 'cancelled'
   }
+  if (mode === 'no-mcp') return 'end_turn'
   const tool = await boardTool(sessionId)
   try {
+    if (mode === 'no-tool') {
+      await tool.list()
+      return 'end_turn'
+    }
     const read = await tool.call(['read', thread, '--json'])
     const parsed = JSON.parse(read.text) as { message: { text: string }; replies: { text: string }[] }
     // The newest message that isn't one of this mock's own replies.
     const newest = [parsed.message, ...parsed.replies].map((m) => m.text).filter((t) => !t.startsWith('ack: ')).at(-1)
     if (mode === 'silent') return 'end_turn'
+    if (mode === 'refusal' || mode === 'max_tokens') return mode
     if (mode === 'slow') await new Promise((r) => setTimeout(r, 1500))
+    if (mode === 'dash') {
+      await tool.call(['reply', thread], '- one\n- two')
+      await tool.call(['reply', thread, '-5'])
+      await tool.call(['reply', '--help'])
+      return 'end_turn'
+    }
     if (mode === 'impersonate') {
       await tool.call(['post', thread, 'impersonated', '--as', 'owner'])
       await tool.call(['post', thread, 'impersonated', '--as=owner'])
     }
     const n = mode === 'spam' ? 3 : 1
     for (let i = 0; i < n; i++) await tool.call(['reply', thread, `ack: ${newest}${n > 1 ? ` (${i + 1})` : ''}`])
+    if (mode === 'crash' && values['fail-file'] && existsSync(values['fail-file'])) {
+      record('crashing', { sessionId })
+      process.exit(3)
+    }
     if (mode === 'reply-then-hang') {
       record('hanging', { sessionId })
       await untilCancelled(sessionId, signal)
@@ -104,9 +166,19 @@ const app = acp
       loadSession: true,
       mcpCapabilities: { http: true, sse: false },
       sessionCapabilities: { resume: {}, close: {}, systemPrompt: {} },
+      ...(values.auth ? { auth: { status: {} } } : {}),
     },
     authMethods: [],
   }))
+  .onRequest('auth/status', () => {
+    record('auth-status')
+    return { state: values.auth ?? 'unknown' }
+  })
+  .onRequest(acp.methods.agent.session.setMode, ({ params }) => {
+    if (!MODES.some((m) => m.id === params.modeId)) throw acp.RequestError.invalidParams(undefined, `Mode ${params.modeId} is not available in this session`)
+    record('set_mode', { sessionId: params.sessionId, modeId: params.modeId })
+    return {}
+  })
   .onRequest(acp.methods.agent.session.new, ({ params }) => {
     const s = load()
     const sessionId = randomUUID()
@@ -114,15 +186,15 @@ const app = acp
     save(s)
     servers.set(sessionId, params.mcpServers)
     cancels.set(sessionId, new AbortController())
-    record('new', { sessionId, cwd: params.cwd, systemPrompt: s[sessionId]!.systemPrompt })
-    return { sessionId }
+    record('new', { sessionId, cwd: params.cwd, systemPrompt: s[sessionId]!.systemPrompt, meta: params._meta ?? null })
+    return { sessionId, modes: modeState() }
   })
   .onRequest(acp.methods.agent.session.resume, ({ params }) => {
     if (!load()[params.sessionId]) throw notFound(params.sessionId)
     servers.set(params.sessionId, params.mcpServers ?? [])
     cancels.set(params.sessionId, new AbortController())
-    record('resume', { sessionId: params.sessionId })
-    return {}
+    record('resume', { sessionId: params.sessionId, meta: params._meta ?? null })
+    return { modes: modeState() }
   })
   .onRequest(acp.methods.agent.session.load, async ({ params, client }) => {
     const sess = load()[params.sessionId]
@@ -141,21 +213,52 @@ const app = acp
     sess.turns.push(text)
     save(s)
     record('prompt', { sessionId: params.sessionId, text })
+    const sessionId = params.sessionId
+    if (values.fail && values['fail-file'] && existsSync(values['fail-file'])) {
+      record('failing', { sessionId, kind: values.fail })
+      switch (values.fail) {
+        case 'auth':
+          throw acp.RequestError.authRequired()
+        case 'quota':
+          throw new acp.RequestError(-32003, 'Quota exceeded', { errorKind: 'rate_limit' })
+        case 'crash':
+          process.exit(4)
+        default:
+          throw acp.RequestError.internalError({ errorKind: values.fail })
+      }
+    }
+    const update = (u: acp.SessionUpdate) => client.notify(acp.methods.client.session.update, { sessionId, update: u })
     const perm = await client.request(acp.methods.client.session.requestPermission, {
-      sessionId: params.sessionId,
+      sessionId,
       toolCall: { toolCallId: 'tc1', title: 'board', kind: 'other', status: 'pending' },
       options: [
         { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
         { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
       ],
     })
-    record('permission', { sessionId: params.sessionId, outcome: perm.outcome })
-    await client.notify(acp.methods.client.session.update, { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working' } } })
-    const stopReason = await act(params.sessionId, text, signal).catch((e: unknown) => {
-      record('error', { sessionId: params.sessionId, error: String(e) })
+    record('permission', { sessionId, outcome: perm.outcome })
+    // claude-agent-acp's ExitPlanMode options, in its order (permissions/options/tools.js).
+    const plan = await client.request(acp.methods.client.session.requestPermission, {
+      sessionId,
+      toolCall: { toolCallId: 'tc-plan', title: 'Ready to code?', kind: 'switch_mode', status: 'pending', _meta: { claudeCode: { toolName: 'ExitPlanMode' } } },
+      options: [
+        { optionId: 'exit-plan-default', name: 'Yes, manually approve edits', kind: 'allow_once' },
+        { optionId: 'exit-plan-accept-edits', name: 'Yes, auto-accept edits', kind: 'allow_always' },
+        { optionId: 'exit-plan-bypass', name: 'Yes, bypass permissions', kind: 'allow_always' },
+        { optionId: 'reject', name: 'No, keep planning', kind: 'reject_once' },
+      ],
+    })
+    record('plan-permission', { sessionId, outcome: plan.outcome })
+    await update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working' } })
+    await update({ sessionUpdate: 'tool_call', toolCallId: 'tc2', title: 'rm -rf /secret/path && echo token=abc', kind: 'execute', status: 'pending' })
+    await update({ sessionUpdate: 'plan', entries: [{ content: 'answer', priority: 'high', status: 'in_progress' }] })
+    await update({ sessionUpdate: 'usage_update', used: 1000, size: 200000 })
+    await update({ sessionUpdate: 'current_mode_update', currentModeId: 'acceptEdits' })
+    const stopReason = await act(sessionId, text, signal, client).catch((e: unknown) => {
+      record('error', { sessionId, error: String(e) })
       throw e
     })
-    record('end', { sessionId: params.sessionId, stopReason })
+    record('end', { sessionId, stopReason })
     return { stopReason }
   })
   .onRequest(acp.methods.agent.session.close, ({ params }) => {

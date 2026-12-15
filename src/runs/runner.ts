@@ -3,15 +3,16 @@
 import type { InboxItemView } from '@vercel/board'
 import type { AgentProfile } from '../board/gateway.ts'
 import type { Limits } from '../config/index.ts'
+import { classifyError, isOutage, type FailureCategory } from '../harness/errors.ts'
 import type { HarnessDriver, HarnessSession } from '../harness/index.ts'
-import { allowAll, type StopReason } from '../harness/types.ts'
+import { allowAll, type SessionUpdate, type StopReason } from '../harness/types.ts'
 import { batchOf, runKey } from '../ingest/batch.ts'
 import type { Logger } from '../log.ts'
 import { errorText } from '../log.ts'
 import { BoardTool } from '../toolkit/board-tool.ts'
 import type { Toolkit } from '../toolkit/server.ts'
 import { pointerPrompt } from './prompt.ts'
-import type { RunRecords, RunStatus } from './records.ts'
+import { isSettled, type RunRecord, type RunRecords, type RunStatus, type Settlement } from './records.ts'
 
 export interface RunnerOptions {
   profile: AgentProfile
@@ -21,6 +22,8 @@ export interface RunnerOptions {
   home: string
   systemPrompt: string
   limits: Limits
+  /** The permission mode sessions are put in (see `OpenRequest.permissionMode`). */
+  permissionMode?: string
   log: Logger
   /** After a cancel, how long the turn may take to wind down before its process is killed. */
   cancelGraceMs?: number
@@ -29,13 +32,18 @@ export interface RunnerOptions {
 }
 
 export type RunResult =
-  | { status: Exclude<RunStatus, 'running' | 'interrupted'>; key: string; session: string; sends: number }
+  | { status: Exclude<RunStatus, 'running' | 'interrupted'>; key: string; session: string | undefined; sends: number; reason?: string }
+  /** The agent could not run (auth, limit, harness): the batch stays unread and runs again later. */
+  | { status: 'unavailable'; key: string; category: 'auth' | 'limit' | 'harness' }
   | { status: 'nothing-new' | 'already-settled' | 'unsettled'; key?: string }
 
 /** Replies read per thread: the newest this many. Longer threads are a known gap. */
 const THREAD_PAGE = 200
 
 type TurnEnd = { kind: 'done'; stopReason: StopReason } | { kind: 'error'; error: unknown } | { kind: 'timeout' } | { kind: 'shutdown' }
+
+/** Stop reasons that end a turn early. With nothing sent, the run failed rather than chose silence. */
+const EARLY_STOPS = new Set<string>(['refusal', 'max_tokens', 'max_turn_requests'])
 
 export class Runner {
   private readonly o: RunnerOptions
@@ -57,14 +65,15 @@ export class Runner {
       await profile.handle.inbox.mark(item.last.id)
       return { status: 'nothing-new' }
     }
-    // The key is the batch's: a run repeated after a crash with the same batch gets the same key,
-    // so its sends dedupe against what it already sent. If the batch grew (a message arrived
-    // mid-run or while the daemon was down), the key is new, so the new message gets an answer of
-    // its own: a possible duplicate answer to the old messages is preferred to a lost message.
+    // The key is the batch's: a run repeated after a crash or an outage with the same batch gets
+    // the same key, so its sends dedupe against what it already sent. If the batch grew (a message
+    // arrived mid-run or while the daemon was down), the key is new, so the new message gets an
+    // answer of its own: a possible duplicate answer is preferred to a lost message.
     const key = runKey(profile.agent, batch.thread, batch.items)
     const log = this.o.log.child({ run: key.slice(0, 12), thread: batch.thread })
     const past = await records.forThread(batch.thread)
-    if (past.some((r) => r.key === key && r.status !== 'running')) {
+    const same = past.filter((r) => r.key === key)
+    if (same.some(isSettled)) {
       // Settled, but the daemon stopped before the mark: finish the mark only.
       await this.markDone(batch.thread, batch.last)
       log.info('run already settled; marked read')
@@ -72,61 +81,108 @@ export class Runner {
     }
     for (const stale of past.filter((r) => r.status === 'running' && r.key !== key)) {
       // An interrupted run whose batch has since grown: this run covers its messages.
-      await records.settle(stale, { status: 'interrupted', sends: 0, error: 'superseded by a larger batch' })
+      await records.settle(stale, { status: 'interrupted', sends: 0, reason: 'superseded' })
       log.info('interrupted run superseded', { superseded: stale.key.slice(0, 12) })
     }
-    const lastSession = past.find((r) => r.session)?.session
-    const record = await records.start({ key, thread: batch.thread, items: batch.items, ...(lastSession ? { session: lastSession } : {}) })
+    const lastSession = sessionToContinue(past)
+    // A record of this batch still `running` is this run, repeated after a crash: carry on with it.
+    // Otherwise a new attempt (the batch ran before and the agent could not run, or it was interrupted).
+    const record =
+      same.find((r) => r.status === 'running') ??
+      (await records.start({ key, thread: batch.thread, items: batch.items, attempt: same.length, ...(lastSession ? { session: lastSession } : {}) }))
     const sessionId = record.session ?? lastSession
-    log.info('run started', { items: batch.items.length, resume: sessionId ?? null })
+    log.info('run started', { items: batch.items.length, resume: sessionId ?? null, ...(same.length ? { attempt: same.length } : {}) })
     await profile.handle.typing(batch.thread, 'thinking').catch(() => {}) // acknowledgement; best effort
 
     const tool = new BoardTool({ board: profile.toolHandle, runKey: key, sendsPerRun: this.o.limits.sendsPerRun, log })
     const reg = this.o.toolkit.register(tool)
     let session: HarnessSession | undefined
     try {
-      session = await this.o.driver.open({
-        ...(sessionId ? { sessionId } : {}),
-        cwd: this.o.home,
-        systemPrompt: this.o.systemPrompt,
-        mcpServers: [reg.mcpServer],
-        signal,
-        onUpdate: (u) => log.debug('session update', { kind: u.sessionUpdate }),
-        onPermission: async (r) => {
-          log.info('permission auto-approved', { tool: r.toolCall.title ?? r.toolCall.toolCallId })
-          return allowAll(r)
-        },
-      })
+      try {
+        session = await this.o.driver.open({
+          ...(sessionId ? { sessionId } : {}),
+          cwd: this.o.home,
+          systemPrompt: this.o.systemPrompt,
+          mcpServers: [reg.mcpServer],
+          ...(this.o.permissionMode ? { permissionMode: this.o.permissionMode } : {}),
+          signal,
+          onUpdate: (u) => onUpdate(log, u),
+          onPermission: async (r) => {
+            const decision = allowAll(r)
+            const meta = r.toolCall._meta as { claudeCode?: { toolName?: unknown } } | undefined
+            const name = typeof meta?.claudeCode?.toolName === 'string' ? meta.claudeCode.toolName : undefined
+            const option = decision.outcome.outcome === 'selected' ? decision.outcome.optionId : 'cancelled'
+            // Titles can hold whole shell commands: kind and tool name only, the title at debug.
+            log.info('permission auto-approved', { kind: r.toolCall.kind ?? null, ...(name ? { tool: name } : {}), option })
+            log.debug('permission request', { title: truncate(r.toolCall.title ?? '', 80) })
+            return decision
+          },
+        })
+      } catch (e) {
+        if (signal.aborted) {
+          log.info('run interrupted by shutdown while opening; items stay unread')
+          return { status: 'unsettled', key }
+        }
+        const category = classifyError(e, 'open')
+        if (isOutage(category)) return await this.unavailable(record, batch.items, category, tool.sends, e, log)
+        throw e
+      }
       if (session.sessionId !== record.session) await records.setSession(record, session.sessionId)
-      log.info('session open', { session: session.sessionId, resumed: session.resumed })
+      log.info('session open', { session: session.sessionId, resumed: session.resumed, mode: session.mode ?? null })
       const end = await this.supervise(session, pointerPrompt(batch), signal)
       if (end.kind === 'shutdown') {
         log.info('run interrupted by shutdown; items stay unread', { sends: tool.sends })
         return { status: 'unsettled', key }
       }
+      if (end.kind === 'error') {
+        const category = classifyError(end.error, 'turn')
+        if (isOutage(category)) return await this.unavailable(record, batch.items, category, tool.sends, end.error, log)
+      }
+      // A turn that ended normally without the harness ever reaching the board server: the
+      // session started without its MCP server. That is the harness's fault, not the model's.
+      if (end.kind === 'done' && reg.requests === 0 && tool.sends === 0) {
+        return await this.unavailable(record, batch.items, 'harness', 0, new Error('the session never reached the board tool server'), log)
+      }
       await this.checkpoint('turn-ended')
-      const status = end.kind === 'done' ? (tool.sends > 0 ? 'sent' : 'silent') : 'failed'
-      const error =
-        end.kind === 'timeout' ? `timed out after ${this.o.limits.runMinutes} min` : end.kind === 'error' ? errorText(end.error) : undefined
+      const outcome = this.outcome(end, tool)
       // Order matters for crashes: marks first, the status label last. Until the label says
       // otherwise the record is `running`, and startup repeats the run.
       await this.markDone(batch.thread, batch.last)
-      await records.writeOutcome(record, {
-        status,
-        sends: tool.sends,
-        session: session.sessionId,
-        ...(end.kind === 'done' ? { stopReason: end.stopReason } : {}),
-        ...(error ? { error } : {}),
-      })
+      await records.writeOutcome(record, { ...outcome, session: session.sessionId })
       await this.checkpoint('outcome-written')
-      await records.setStatus(record, status)
-      if (end.kind === 'error') log.error('harness failed mid-turn; run settled as failed and its messages marked read', { sends: tool.sends, error })
-      else log.info('run settled', { status, sends: tool.sends, ...(error ? { error } : {}) })
-      return { status, key, session: session.sessionId, sends: tool.sends }
+      await records.setStatus(record, outcome.status, outcome.reason)
+      const fields = { status: outcome.status, sends: tool.sends, ...(outcome.reason ? { reason: outcome.reason } : {}), ...(outcome.error ? { error: outcome.error } : {}) }
+      if (end.kind === 'error') log.error('harness failed mid-turn; run settled as failed and its messages marked read', fields)
+      else if (outcome.status === 'failed' || outcome.reason) log.warn('run settled without an answer', fields)
+      else log.info('run settled', fields)
+      return { status: outcome.status, key, session: session.sessionId, sends: tool.sends, ...(outcome.reason ? { reason: outcome.reason } : {}) }
     } finally {
       reg.dispose()
       await session?.close()
     }
+  }
+
+  private outcome(end: Exclude<TurnEnd, { kind: 'shutdown' }>, tool: BoardTool): Settlement & { status: 'sent' | 'silent' | 'failed' } {
+    const sends = tool.sends
+    if (end.kind === 'timeout') return { status: 'failed', sends, reason: 'timeout', error: `timed out after ${this.o.limits.runMinutes} min` }
+    if (end.kind === 'error') return { status: 'failed', sends, reason: 'error', error: errorText(end.error, 200) }
+    const stopReason = end.stopReason
+    if (sends > 0) return { status: 'sent', sends, stopReason }
+    if (EARLY_STOPS.has(stopReason)) return { status: 'failed', sends, stopReason, reason: `stop:${stopReason}` }
+    if (tool.calls === 0) return { status: 'silent', sends, stopReason, reason: 'no-tool-call' }
+    return { status: 'silent', sends, stopReason }
+  }
+
+  /**
+   * The agent could not run. The batch stays unread: its first message is marked unread again
+   * (a reply sent before the failure marked the thread read). The record is closed as `failed`
+   * with the category, which does not count as settled, so the batch runs again later.
+   */
+  private async unavailable(record: RunRecord, items: string[], category: 'auth' | 'limit' | 'harness', sends: number, e: unknown, log: Logger): Promise<RunResult> {
+    await this.o.profile.handle.inbox.mark(items[0]!, { unread: true })
+    await this.o.records.settle(record, { status: 'failed', sends, reason: category, error: describe(category) })
+    log.warn('agent cannot run; items stay unread', { category, sends, error: errorText(e, 200) })
+    return { status: 'unavailable', key: record.key, category }
   }
 
   private async checkpoint(name: string) {
@@ -176,4 +232,37 @@ export class Runner {
       if (onAbort) signal.removeEventListener('abort', onAbort)
     }
   }
+}
+
+/**
+ * The session a new run of the thread continues: the newest record's. Not after a run that failed
+ * other than for auth or a limit: that session may be what broke (a corrupt transcript, a context
+ * it can't get past), so the thread starts a new one.
+ */
+function sessionToContinue(past: RunRecord[]): string | undefined {
+  const last = past.find((r) => r.session)
+  if (!last) return undefined
+  if (last.status === 'failed' && last.reason !== 'auth' && last.reason !== 'limit') return undefined
+  return last.session
+}
+
+function onUpdate(log: Logger, u: SessionUpdate): void {
+  switch (u.sessionUpdate) {
+    case 'tool_call':
+      log.debug('tool call', { kind: u.kind ?? null, status: u.status ?? null })
+      break
+    case 'current_mode_update':
+      log.info('permission mode changed', { mode: u.currentModeId })
+      break
+    default:
+      log.debug('session update', { kind: u.sessionUpdate })
+  }
+}
+
+function describe(c: FailureCategory): string {
+  return c === 'auth' ? 'harness not logged in' : c === 'limit' ? 'usage or rate limit' : 'harness unavailable'
+}
+
+function truncate(s: string, n: number): string {
+  return s.length > n ? `${s.slice(0, n - 1)}…` : s
 }
