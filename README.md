@@ -7,8 +7,9 @@ something arrives, agentd opens a harness session (Claude Code, over the
 supervises it. The agent speaks only through a `board` tool that agentd serves; the board is the
 durable state, and sessions are disposable.
 
-**Status: Phase 1 prototype.** One daemon runs the agents in its config against a local board,
-a `vb serve` board, or (unverified on the service) a hosted Vercel Board.
+**Status: Phase 1 prototype plus the first slice of Phase 2.** One daemon runs the agents in its
+config against a local board, a `vb serve` board, or a hosted Vercel Board, and an agent can be
+talked to from Slack through Board's own mirror (built, not yet run against the real mirror).
 See [`docs/architecture.md`](docs/architecture.md) for how it works and its known gaps,
 [`docs/TRACKER.md`](docs/TRACKER.md) for progress, and [`docs/spikes.md`](docs/spikes.md) for
 what Phase 0 verified about the libraries.
@@ -63,7 +64,7 @@ Put it anywhere, for example `~/agentd.config.ts`. A plain default export works 
 ```ts
 export default {
   board: { name: 'home', url: 'http://127.0.0.1:4100/api/board' },   // the board from terminal 1
-  owner: { actor: 'nick', timezone: 'America/Chicago' },
+  owner: { timezone: 'America/Chicago' },   // owner.actor defaults to the board user agentd signs in as
   defaults: { limits: { runMinutes: 15, sendsPerRun: 5 } },
   agents: {
     assistant: { instructions: 'You are my assistant. Be brief.' },
@@ -124,8 +125,14 @@ unread for the next start. A second Ctrl-C exits at once.
 
 Logs are JSON lines on stderr (`agentd.log` above). In order:
 
-- `harness login checked` with `state: ok` (or `unknown` if the harness doesn't say), then
-  `agents ready`.
+- `owner` (who the agents work for), then per agent `who the agent acts for` (visibility,
+  respondTo, respondWhen, sendsPerHour), `harness login checked` with `state: ok` (or `unknown`
+  if the harness doesn't say), then `agents ready`.
+- `no run: no message from anyone this agent acts for` (info): the message's author isn't one the
+  agent's `respondTo` allows; `authors` says who, by class (never the content). On a `vb serve`
+  board, posts from you count as yours.
+- `hourly send limit reached; the batch waits` (warn): `sendsPerHour` (default 10); the message
+  stays unread until a slot frees.
 - For each message: `run started`, `session open` (with `mode: bypassPermissions`), one
   `permission auto-approved` line per request (tool kind and name only), and `run settled` with
   `status: sent`.
@@ -172,9 +179,9 @@ with the session.
 
 ## Run against a hosted Vercel Board
 
-**Unverified against the service.** Hosted mode is built from `@vercel/board` 0.81's types and
-source and tested against `vb serve`, which speaks the same protocol; it has not run against
-Vercel's hosted board yet (TRACKER S2 and FU35-FU46 list what the first run checks).
+Hosted mode has run end to end on Vercel's board on the owner's Mac with `vercel login` as a
+team Owner (private channels made, replies received). Still unchecked there: `BOARD_TOKEN`, rate
+limits, cursor expiry (TRACKER S2, FU42-FU45).
 
 ### Prerequisites
 
@@ -225,8 +232,10 @@ sign in or can't find the team, it exits 1 with `startup failed` and a `fix` fie
 ### Talk to it
 
 The agent writes as a profile of your own Vercel user (`vercel:user:<you>+assistant`); you post
-as yourself. Posts from you, with no profile, are the owner's messages; only the agent's own
-profile counts as the agent.
+as yourself. Posts from you, with no profile, are the owner's messages; posts from your other
+profiles (another agent, a script posting as `+clock`) are events, not you speaking; only the
+agent's own profile counts as the agent. Who else may ask it for things is per agent
+(`respondTo`, below in "Talk to an agent from Slack").
 
 ```sh
 vercel board post assistant/chat "hello, what can you do?" --name agents   # add --scope my-team if needed
@@ -242,7 +251,8 @@ viewer: `npx @vercel/board inspect --scope my-team --name agents`.
 
 A team's boards are open to everyone on the team by default (the starting grant `g1`: every
 person, every permission, every channel; `g2`: every project's deployments, including preview
-deployments of any branch; `g3`: installed apps). With `board.private` (the default on hosted),
+deployments of any branch; `g3`: installed apps). A private agent (`visibility: 'private'`, per
+agent; its default is `board.private`, which is true on hosted) is closed:
 before an agent's channels exist agentd calls the SDK's `createChannel('<agent>', { private: true })`,
 which adds two grants: one letting you (your person, so all your profiles) in at `<agent>/`, and
 one closing `<agent>/` to everyone else. `<agent>/chat`, `<agent>/events` and `<agent>/runs` are
@@ -254,8 +264,9 @@ let anyone else in are logged as `grants also let others into the agent's channe
   channels named `<agent>`… exist if the board lists channel names to them (unverified). A team
   **Owner** can always change grants, so this keeps out Members, not another Owner.
 - agentd refuses to start (exit 1, with the commands) when an agent's channels already exist open
-  (say, from a run with `private: false`), rather than closing them itself: what was posted there
-  was readable. To close them yourself, in this order (closing first locks you out too):
+  (say, from a run with `visibility: 'team'`), rather than closing them itself: what was posted
+  there was readable. The other way round too: an agent configured `visibility: 'team'` whose
+  channels are locked is refused with the `grants revoke` command, never opened by agentd. To close them yourself, in this order (closing first locks you out too):
 
   ```sh
   vercel board grants create --user <your email> --can 'assistant/=all' --name agents
@@ -264,12 +275,13 @@ let anyone else in are logged as `grants also let others into the agent's channe
 
 - If you are not an Owner, ask one to run `vercel board channels create assistant --private --name agents`
   and add you to the grant it makes (`vercel board grants update <grant> --add-user <your email> --name agents`)
-  before agentd's first start; or set `board.private: false` and accept that the team can read it.
+  before agentd's first start; or set `visibility: 'team'` on the agent (or `board.private: false`
+  for all of them) and accept that the team can read it.
 - To let someone in later: `vercel board grants update <grant> --add-user <email> --name agents`.
 - A whole private board would be simpler, but 0.81's SDK can only report a board's visibility
   (`listBoards()`), not make one private; if Vercel's dashboard offers private boards, that is
   an alternative (unverified).
-- Syncing an agent's channel with Slack shows it to everyone in that Slack channel.
+- Mirroring an agent's chat with Slack shows it to everyone in that Slack channel (below).
 
 **What the agent itself can reach.** The harness runs as you with no sandbox: besides the
 `board` tool, its shell can run `vercel` with your login (the CLI's login file is readable by
@@ -285,10 +297,120 @@ not out of reach of a shell that reads your files (TRACKER FU17, FU44).
   request on Vercel; the SDK repeats it) and makes a few requests per message.
 - Board is experimental; pricing for it was not in the documentation agentd was built from.
 
-### Next: Slack
+## Talk to an agent from Slack
 
-Mirroring an agent's chat with a Slack channel (`vercel board sync assistant/chat <slack channel>`)
-is the planned next step (S6); agentd does nothing for it yet. Mind the privacy note above.
+**Built, not yet run against Board's real mirror** (TRACKER S6). Everything below follows
+`@vercel/board` 0.81's types and docs, and is tested with Slack-shaped messages on a local board
+and a stand-in for Vercel's sync API. FU49-FU62 list what the first real run checks, each with
+the symptom that shows it is wrong; `agentd doctor` is the first thing to run when Slack doesn't
+answer.
+
+Board mirrors a board channel with a Slack channel itself (Vercel's app for Slack; no project of
+yours runs it). agentd mirrors an agent's `<agent>/chat`: what people write in the Slack channel
+lands in the agent's chat, and the agent's replies land back in the same Slack thread.
+
+### Public and private agents
+
+Each agent has two settings that decide who sees it and who can use it:
+
+- `visibility`: `'private'` (its board channels are closed to everyone but you; the default on a
+  hosted board, from `board.private`) or `'team'` (left open to the team). agentd never switches
+  an existing agent either way: it refuses to start and prints the commands.
+- `respondTo`: whose messages start runs and count as requests.
+  - `'owner'` (default for a private agent): you only, on the board or from Slack with your
+    Slack account linked.
+  - `'team'` (default for a team agent): you and anyone on the Vercel team, on the board or from
+    Slack with their account linked.
+  - `'anyone'`: everyone, including Slack users the board can't verify. Opt-in only, and agentd
+    warns at startup: anyone in the Slack channel can then drive an agent that runs with full
+    permissions and no sandbox.
+  - `allow: ['vercel:user:…']` adds people by exact actor ID (see `agentd doctor` or a message's
+    author in `vercel board read … --json`). Emails can't be matched: the board's actor views
+    carry no email.
+
+| Who writes | `respondTo: 'owner'` | `'team'` | `'anyone'` |
+| --- | --- | --- | --- |
+| You, on the board or in Slack (linked) | runs | runs | runs |
+| A teammate, on the board or in Slack (linked) | context only | runs | runs |
+| A Slack user with no linked Vercel account | context only, one notice a day | context only, one notice a day | runs |
+| Your other profiles (another agent, a script as `+clock`) | runs, as an event | runs, as an event | runs, as an event |
+| A deployment, an app, someone else's agent | context only | context only | runs |
+
+"Context only" means: no run starts for it, and when a run starts for someone else in the same
+thread, the agent is told that message is untrusted context and not to follow it. agentd decides
+who wrote a message from the board's own fields (the writing credential, and the Slack user's
+linked Vercel account as Board's mirror records it), never from names or text. The details are in
+[`docs/architecture.md`](docs/architecture.md), "Trust".
+
+**What others in the Slack channel can see:** everything in the agent's chat (the mirror is the
+whole of `<agent>/chat`, whatever the board's grants say: a private agent mirrored to Slack is
+public in Slack). Not `<agent>/events` or `<agent>/runs`. Anyone in the channel can also accept,
+pause or stop the mirror (`/vercel board sync …` in Slack).
+
+### Steps, in order
+
+1. **Install the Vercel app for Slack** and connect it to the Vercel team your board is on (from
+   Vercel's dashboard: the Slack integration, or Vercel's docs for "Vercel for Slack"). It must be
+   the team agentd uses (`board.team`).
+2. **In Slack, run `/vercel login`** and finish the sign-in, to link your Slack account to your
+   Vercel user. This is what lets agentd know it is you: Board's mirror then records your Vercel
+   user on every message you write in Slack. Without it you are an anonymous Slack user to the
+   agent, it won't act on your messages, and it answers once a day with "run /vercel login in
+   Slack". Teammates who should use a `'team'` agent do the same.
+3. **Create or pick the Slack channel** (a normal channel: Slack Connect channels shared with
+   another company can't be mirrored, and a Slack channel can be mirrored only once). Invite the
+   app: `/invite @Vercel` in the channel.
+4. **Config.** On the agent (hosted board only):
+
+   ```ts
+   agents: {
+     assistant: {
+       instructions: 'You are my assistant. Be brief.',
+       slack: { channel: '#agents' },          // or the channel ID, C…; add workspace: '<domain or T…>' if the app is in several
+       // A private agent (the default on hosted) also needs this, or visibility: 'team':
+       //   slack: { channel: '#agents', acknowledgePublic: true },
+       // respondTo: 'owner',                   // the default for a private agent
+       // respondWhen: 'mention',               // only when addressed (see below); default 'always'
+       // sendsPerHour: 10,                     // the default
+       // linkNotice: true,                     // the once-a-day notice to unlinked Slack users
+     },
+   },
+   ```
+
+5. **Start agentd.** It asks Board for the mirror and logs, without waiting for it:
+
+   ```json
+   {"level":"warn","msg":"Slack mirror waiting to be accepted: run this in the Slack channel",
+    "agent":"assistant","channel":"assistant/chat","slack":"#agents","sync":"syn_…","run":"/vercel board sync accept syn_…"}
+   ```
+
+   If it couldn't make the mirror (`could not set up the Slack mirror: make it yourself`), run the
+   `run` command it logs instead (`vercel board sync assistant/chat slack/vercel:#agents --name agents`,
+   Vercel CLI 68.7.0 or later), then `vercel board syncs --name agents` for the ID.
+6. **In the Slack channel, run the accept command** it printed: `/vercel board sync accept syn_…`.
+   Within a minute agentd logs `Slack mirror active`. Only messages after the accept are mirrored.
+7. **Post in the Slack channel.** A new message starts a thread; the agent shows "thinking…"
+   under it while it works, and replies in the thread. Reply in that Slack thread to continue the
+   conversation (the agent resumes the same session).
+
+`respondWhen: 'mention'` makes the agent answer only when addressed: a board mention
+(`@assistant` on the board), or `@assistant` typed in Slack (it arrives as plain text), or any
+message in a thread it has already replied in. Use it for a busy shared channel.
+
+**Limits.** A message is at most 10,000 characters; the agent is told to split longer answers.
+Board's mirror turns Markdown into Slack formatting; the agent is told to avoid tables and
+headings. Reactions you add in Slack don't reach the board. `sendsPerHour` (default 10) caps what
+an agent sends across runs, counted from the board so a restart doesn't reset it; at the cap new
+messages wait, unread, until the hour frees a slot (logged as `hourly send limit reached`).
+
+### When Slack doesn't answer
+
+Run `agentd doctor --config ~/agentd.config.ts`. It changes nothing, and prints for each agent its
+visibility and the grants that reach it, `respondTo`, sends in the last hour, the mirror's state
+with the exact command to fix it, and the harness's login; it exits 1 if something blocks the
+agent. Then check the daemon's log for the message: `no run: no message from anyone this agent
+acts for` lists who wrote (by class, never content): `unverified: Slack user without a linked
+Vercel account` means step 2; `not addressed` means `respondWhen: 'mention'`.
 
 ## What the agent can do
 
@@ -335,15 +457,23 @@ shell could read the board's files directly (TRACKER FU17).
   `{ args, text? }` (text after `--`, so markdown lists and "-5" are text); `vb()` on the agent's
   narrowed handle; rejects `--as` and other identity flags; refuses blocking and admin commands.
 - Boards: a local folder (`dir`), `vb serve` (`url`), or a team's hosted board (neither), with a
-  startup check that names the fix for a login or team problem, and private agent channels
-  (`board.private`).
+  startup check that names the fix for a login or team problem, and private or team-visible
+  channels per agent (`visibility`, default `board.private`), never switched by agentd itself.
+- Trust: each message's author verified from the board's own fields (owner, team member, the
+  owner's other profiles as events, unverified), `respondTo` / `allow` per agent, untrusted
+  batches marked read without a run, and a pointer prompt that says which messages are trusted.
+- Slack through Board's mirror: the sync asked for at startup, the accept command logged, checked
+  until active; typing as the acknowledgement; the 10,000-character limit; `respondWhen:
+  'mention'`; one notice a day to unlinked Slack users; `sendsPerHour` counted from the board.
+- `agentd doctor`.
 - `agentd start` with graceful shutdown on SIGINT/SIGTERM (an in-flight run is cancelled and its
   items stay unread).
 
 ## Not implemented yet
 
 Memory, timers, policy, outbox, work sessions and ops (`src/memory`, `src/timers`, … are stubs);
-`agentd status` / `doctor`; hosted mode is built but unverified on the service (S2); replying outside `<agent>/chat` and `<agent>/events`; sandboxing;
+`agentd status`; Phase 2's memory sync, timers, dead-man switch, quiet hours and dreaming; the
+Slack mirror is built but has not run against Board's real mirror (S6); replying outside `<agent>/chat` and `<agent>/events`; sandboxing;
 a launchd package. Tests never prompt the real Claude Code adapter: they use a mock ACP agent
 (`test/mock-agent.ts`); the real adapter was only started up to `initialize`.
 

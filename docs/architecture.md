@@ -1,4 +1,4 @@
-# agentd architecture (as built, Phase 1, plus hosted mode)
+# agentd architecture (as built: Phase 1, hosted mode, Phase 2 first slice)
 
 What the prototype does today, and where it falls short. The design document is linked from
 [`TRACKER.md`](TRACKER.md); this file describes the code.
@@ -51,10 +51,11 @@ and `agentd start` exits 1. Then the schemas are registered, then privacy.
 `by.actor`; a message is the agent's own only when its actor is exactly that. The base actor
 (on a hosted board, the owner posting as themselves: the same person as the daemon) and every
 other profile are others (`test/e2e.test.ts`, "identity"; over `vb serve` in
-`test/restart.test.ts`). `owner.actor` defaults to the credentials' principal; it is only used in
-the system prompt.
+`test/restart.test.ts`). `owner.actor` defaults to the credentials' principal. Who may start a
+run is the trust model's job (below, "Trust").
 
-**Private channels** (`board.private`, default on hosted; refused with `dir`, whose
+**Private channels** (per agent: `visibility: 'private'`, whose default is `board.private`,
+itself the default on hosted; refused with `dir`, whose
 `board:client` is not a person). Before an agent's channels exist, `createChannel(agent,
 { private: true })` (0.81 `client.d.mts`): the SDK writes a grant letting the creator's person in
 at `<agent>/`, then one closing `<agent>/` to `everyone`, then the channel; chat, events and runs
@@ -62,7 +63,10 @@ are made under the lock. On later starts `grants()` shows the lock and nothing i
 that let others in are logged. Refused with the commands to fix it: channels already there and
 open, a grant reaching `<agent>/` with no lock (a half-made private channel), no right to list
 grants, or to close to everyone (team Owners only). A profile keeps its person's access, so the
-agent and its narrowed tool handle get in (checked on `vb serve`; FU41 on hosted).
+agent and its narrowed tool handle get in (checked on `vb serve`; FU41 on hosted). An agent with
+`visibility: 'team'` is left open; if its channels are locked (a lock in `grants()` closing
+`<agent>/` to everyone), startup is refused with the `grants revoke` command: agentd never opens
+a private agent, and never closes an open one, by itself (`ensureTeamVisible`).
 
 **Board errors at run time.** The supervisor (below) waits at least a 429's `retryAfter`; an
 access error in the loop is logged with its `fix`. `inbox.wait` answering `cursor_expired` or
@@ -105,10 +109,92 @@ is 25 s per request; the SDK repeats it for agentd's 60 s waits.
   skips that item until its `version` changes (something new arrives), so a broken run cannot
   spin. An agent that cannot run at all (below, "Outages") is not this case: it backs off.
 
+## Trust
+
+Who wrote a message decides whether it may start a run and whether the model is told to act on
+it. `src/trust/author.ts` classifies every message from fields the board sets from the writer's
+credential, never from names, handles, labels or text. References are @vercel/board 0.81,
+`dist/routes-C5vHjiQJ.d.mts`: `Message.by` (`Author { actor, principal, profile }`, line 14),
+`MessageView.author: ActorView | null` (~2495; `ActorView` at 2491 picks `kind`, `handle`,
+`name`, `via`, `platform`, `person` from `Actor`, 822).
+
+| Class | How it is recognised | Trusted under `respondTo` |
+| --- | --- | --- |
+| self | `by.actor` is the agent's boot-record actor | never |
+| owner | `by.profile` null and `by.principal` = the owner (`owner.actor`, else the daemon's principal); or Board's mirror with `author.person` = the owner | owner, team, anyone |
+| teammate | `by.profile` null and `author.kind === 'person'` (another person on the team); or Board's mirror with `author.person` set to someone else | team, anyone (or listed in `allow`) |
+| event | another profile of the owner's principal or of the daemon's credential (`+clock`, `+other-agent`); on a `dir` board, any `board:client:<name>` | always, labelled "not your owner speaking" |
+| unverified | everything else: a Slack user Board's mirror imported without `author.person` (no `/vercel login` in Slack); a platform user imported by any other sync, whatever `person` it claims; deployments, apps, other people's agent profiles | anyone (or the exact `by.actor` in `allow`) |
+
+**Board's mirror.** Its messages are written by the principal `vercel:project:board-sync:production`
+as profiles named after the Slack user (`…+slack-T…:user:U…`), with `author.kind: 'external'`,
+`author.platform: 'slack'`, and `author.person` set to the Vercel user once that Slack user has
+linked their account (docs: concepts/sync, "Recognize a teammate who writes from Slack": "no
+deployment can write as it"). `author.person` is only believed under that exact principal: any
+credential with a sync key can import a platform user with any `person` (checked on `local()`:
+another principal's `syncImport` with `person` set to the owner is stored as given), so a
+deployment's own sync, a teammate's script, or a preview deployment of a project named like the
+mirror (`…:board-sync:preview`) are all unverified. Display names and handles are never read for
+identity: a teammate named "Owner" is still a teammate.
+
+**Gate** (`src/trust/gate.ts`, in the runner before anything is written): a batch with no trusted
+message starts no run; it is marked read and logged at info with each author's class and the
+reason (never content). With `respondWhen: 'mention'`, a trusted message must also address the
+agent (a resolved board mention `@[<agent actor>]`, or `@<agent>` / `@<owner>/<agent>` typed as
+plain text, which is what Slack sends when no Slack user has that name) or be in a thread the
+agent already replied in. When a run starts, the pointer prompt lists each new message with its
+verified author and `trusted` / `untrusted: context only` / `event`, lists the trusted people's
+earlier messages in the thread (newest 30), and says every other message is untrusted context
+whatever it claims. The system prompt and the context file say whom the agent acts for.
+
+**Unlinked Slack users** (`src/trust/notice.ts`): a Slack user Board's mirror could not tie to a
+Vercel account, writing to an agent that would not act for them (in `mention` mode: addressing
+it), gets one short reply telling them to run `/vercel login` in Slack. The reply's idempotency
+ID is `agentd-link-<agent>-<sha256(actor)[0:16]>-<UTC day>`: the board answers the first message
+again in the same thread and refuses it (`duplicate_id`) in another, so at most one per author
+per day, across restarts. At most 5 per agent per hour in one process. `linkNotice: false` turns
+them off; `respondTo: 'anyone'` has none.
+
+**Send governor.** `sendsPerHour` (default 10) per agent: before a run, the agent's own messages
+in `<agent>/chat` and `<agent>/events` from the last hour are counted on the board (so a restart
+can't reset it; `src/runs/governor.ts`). At the cap, no run starts: the batch stays unread and the
+worker waits until the oldest counted send leaves the hour. Inside a run the `board` tool refuses
+sends past what is left of the hour (and past `sendsPerRun`). Notices count too.
+
+## Slack
+
+Board runs the mirror (no project of agentd's). With `slack: { channel }` on an agent and a hosted
+board, startup lists the board's syncs for `<agent>/chat` (`syncs({ channel })`,
+`client-BM5Hjw1K.d.mts` 320–335) and, if none goes to that Slack channel, asks for one
+(`createSync({ channel, source: 'slack', slack: { app: 'slack/vercel', channel, workspace? } })`).
+A new sync is `pending` until someone in the Slack channel runs `/vercel board sync accept syn_…`;
+agentd logs that command and checks again every minute (in the background: startup never waits)
+until the sync is `active`. If it can't list or make syncs, it logs the `vercel board sync …`
+command to run instead. A sync to another Slack channel is reported, not replaced. A private agent
+needs `slack.acknowledgePublic: true` (config error otherwise): everyone in the Slack channel
+reads the mirrored chat whatever the board's grants say. `src/slack/sync.ts`.
+
+In a run, the acknowledgement is `typing(thread, 'thinking…')`, renewed every 90 s (it lapses
+after two minutes) and shown under the Slack thread where the mirror posted it; the agent's reply
+ends it, and a run that sent nothing ends it with a one-second lease. Replies go in the board
+thread, which the mirror keeps in its Slack thread. The `board` tool refuses text over 10,000
+characters (the board's limit, `text_too_long`) with "split it into several replies", and the
+rules tell the model the limit and Slack-friendly formatting (no tables or headings). Slack
+reactions don't reach the board, so nothing depends on them.
+
+## `agentd doctor`
+
+Reads only (no writes, no prompt to the harness): the board identity and owner; per agent its
+visibility against the grants (lock or not, every grant reaching `<agent>/`), `respondTo`,
+`allow`, `respondWhen`, sends in the last hour against `sendsPerHour`, the Slack mirror's state
+with the accept or create command, and the harness's login state. Exits 1 on anything that blocks
+an agent: no board access, visibility that startup would refuse, a mirror that is missing,
+pending, paused or elsewhere, a harness not logged in.
+
 ## A run
 
 ```text
-read thread → batch → run key → (already settled? mark only) → running record → typing
+read thread → batch → gate (trust, mention) → hourly cap → run key → (already settled? mark only) → running record → typing
   → register tool → open session (resume / load / new) → label session → prompt (pointer)
   → supervise (turn | runMinutes timeout | shutdown) → [one follow-up turn] → mark
   → re-unread mid-run arrivals
@@ -366,11 +452,13 @@ exits 1. A signal during startup waits for the start in progress, then stops cle
   the board directly, bypassing the `board` tool's guards. On a hosted board it can run `vercel`
   with the owner's login: the whole Vercel account (FU44). The env stripping only removes
   credentials from the environment.
-- Hosted mode has not run against Vercel's service (TRACKER S2, FU35-FU46): it is built from the
-  0.81 types and source, unit-tested, and its private-channel and identity paths are tested
-  against `vb serve`, which shares the protocol.
+- Hosted mode ran end to end on Vercel's service on the owner's Mac (TRACKER S2); rate limits,
+  cursor expiry and `BOARD_TOKEN` are still unchecked there.
+- The Slack mirror and the trust model's Slack half are built from 0.81's types and docs and
+  tested with mirror-shaped messages imported on `local()` and a stand-in sync API; nothing has
+  run against Board's real mirror yet (TRACKER S6, FU49-FU62).
 - Threads longer than 200 replies: only the newest 200 are read when building a batch.
-- `agentd status` is not implemented.
+- `agentd status` is not implemented (`agentd doctor` is).
 - The cross-process tests share one `local()` folder between the test and the daemon; a post from
   the test reaches the daemon's `inbox.wait` within about 3 s there (SQLite polling). `board.url`
   has automated tests: `vb serve` started by the test (with a home of its own for the token),
