@@ -37,6 +37,8 @@ export interface DaemonOptions {
   syncApi?: SyncApi
   /** How often a Slack mirror that isn't active yet is checked again. Default 60 s. */
   syncRecheckMs?: number
+  /** The typing status's timings (tests): renewal, and the quiet after a send. */
+  typing?: { everyMs?: number; quietAfterSendMs?: number }
 }
 
 export class Daemon {
@@ -195,6 +197,8 @@ export class Daemon {
           ...(s.linkNotice && s.respondTo !== 'anyone' ? { notices: new LinkNotices(profile.handle, name, s.respondTo, log) } : {}),
           ...(this.opts.cancelGraceMs !== undefined ? { cancelGraceMs: this.opts.cancelGraceMs } : {}),
           ...(this.opts.checkpoint ? { checkpoint: this.opts.checkpoint } : {}),
+          ...(this.opts.typing?.everyMs !== undefined ? { typingEveryMs: this.opts.typing.everyMs } : {}),
+          ...(this.opts.typing?.quietAfterSendMs !== undefined ? { typingQuietAfterSendMs: this.opts.typing.quietAfterSendMs } : {}),
         })
         const loop = new InboxLoop({
           handle: profile.handle,

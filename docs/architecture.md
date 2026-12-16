@@ -209,8 +209,15 @@ needs `slack.acknowledgePublic: true` (config error otherwise): everyone in the 
 reads the mirrored chat whatever the board's grants say. `src/slack/sync.ts`.
 
 In a run, the acknowledgement is `typing(thread, 'thinking…')`, renewed every 90 s (it lapses
-after two minutes) and shown under the Slack thread where the mirror posted it; the agent's reply
-ends it, and a run that sent nothing ends it with a one-second lease. Replies go in the board
+after two minutes) and shown under the Slack thread where the mirror posted it (`src/runs/typing.ts`).
+In 0.81 no call takes it down: Slack drops it when the app posts in the thread or after about two
+minutes, whatever the board lease, and any typing call (an empty status included: the client
+drops it and Slack shows "Typing…") sets it again. So agentd makes no typing call after the run's
+turns end: the renewals stop and a call in flight is awaited before anything settles, on every
+path. A send waits for a call in flight; after it, the status comes back only at a renewal at
+least 20 s later while the turn still runs. At the end, a thread no platform shows (`typing`
+answered no `targets`) gets a one-second lease; a mirrored one gets nothing (the reply took it
+down, or it lapses). Batches the gate or the hourly cap skip get no typing. Replies go in the board
 thread, which the mirror keeps in its Slack thread. The `board` tool refuses text over 10,000
 characters (the board's limit, `text_too_long`) with "split it into several replies", and the
 rules tell the model the limit and Slack-friendly formatting (no tables or headings). Slack

@@ -23,6 +23,8 @@ export interface BoardToolOptions {
   callTimeoutMs?: number
   /** Runs one vb call; `vb` itself unless a test stands in for it. */
   vb?: typeof vb
+  /** Awaited before each send (the run's typing status waits on it), and called after it, sent or not. */
+  aroundSend?: { before(): Promise<void>; after(): void }
 }
 
 /** Reactions one run may add or remove. */
@@ -89,8 +91,11 @@ export class BoardTool {
       argv = withIdempotencyKey(argv, sendId(this.o.runKey, this.ordinals + 1))
     }
     // vb() runs one call at a time per process (its docs): bound each so none holds the rest.
+    if (kind === 'send') await this.o.aroundSend?.before()
     const timeout = AbortSignal.timeout(this.o.callTimeoutMs ?? 30_000)
-    const res = await (this.o.vb ?? vb)(this.o.board, argv, { refuse: REFUSED_COMMANDS, signal: timeout })
+    const res = await (this.o.vb ?? vb)(this.o.board, argv, { refuse: REFUSED_COMMANDS, signal: timeout }).finally(() => {
+      if (kind === 'send') this.o.aroundSend?.after()
+    })
     this.o.log.debug('board tool call', { command, code: res.code })
     if (res.code === 0) {
       // A send counts when a message came back (its ID, or `--json`'s message), not on help text.

@@ -16,6 +16,7 @@ import type { LinkNotices } from '../trust/notice.ts'
 import { sentInLastHour } from './governor.ts'
 import { followUpPrompt, pointerPrompt } from './prompt.ts'
 import { cwdKey, isSettled, type RunRecord, type RunRecords, type RunStatus, type Settlement } from './records.ts'
+import { Typing } from './typing.ts'
 
 export interface RunnerOptions {
   profile: AgentProfile
@@ -45,6 +46,8 @@ export interface RunnerOptions {
   typingStatus?: string
   /** How often the typing status is renewed (it lapses after two minutes). Default 90 s. */
   typingEveryMs?: number
+  /** After a send, how long before a renewal may show the status again. Default 20 s. */
+  typingQuietAfterSendMs?: number
   /** Test hook, called at named points after the turn: throwing there simulates a crash. */
   checkpoint?: (name: string) => void | Promise<void>
 }
@@ -158,9 +161,14 @@ export class Runner {
     // A repeated run whose session was made in another folder starts a new one too.
     const sessionId = record.session && record.cwd !== undefined && record.cwd !== here ? undefined : (record.session ?? lastSession)
     log.info('run started', { items: batch.items.length, resume: sessionId ?? null, ...(same.length ? { attempt: same.length } : {}) })
-    const typing = this.keepTyping(batch.thread)
+    // Only now, past the trust gate and the hourly cap: a skipped batch shows no typing.
+    const typing = new Typing(profile.handle, batch.thread, {
+      ...(this.o.typingStatus !== undefined ? { status: this.o.typingStatus } : {}),
+      ...(this.o.typingEveryMs !== undefined ? { everyMs: this.o.typingEveryMs } : {}),
+      ...(this.o.typingQuietAfterSendMs !== undefined ? { quietAfterSendMs: this.o.typingQuietAfterSendMs } : {}),
+    })
 
-    const tool = new BoardTool({ board: profile.toolHandle, runKey: key, sendsPerRun: this.o.limits.sendsPerRun, hourlyLeft: this.o.sendsPerHour - hour.count, log })
+    const tool = new BoardTool({ board: profile.toolHandle, runKey: key, sendsPerRun: this.o.limits.sendsPerRun, hourlyLeft: this.o.sendsPerHour - hour.count, log, aroundSend: typing.aroundSend })
     const reg = this.o.toolkit.register(tool)
     let session: HarnessSession | undefined
     const watch = new TurnWatch()
@@ -190,6 +198,7 @@ export class Runner {
           },
         })
       } catch (e) {
+        await typing.stop()
         if (signal.aborted) {
           log.info('run interrupted by shutdown while opening; items stay unread')
           return { status: 'unsettled', key }
@@ -214,6 +223,8 @@ export class Runner {
           log.info('follow-up turn ended', { sends: tool.sends, ...(end.kind === 'done' ? { stopReason: end.stopReason } : { end: end.kind }) })
         }
       }
+      // The turns are over: the status ends before anything settles, whatever the outcome.
+      await typing.stop()
       if (end.kind === 'shutdown') {
         log.info('run interrupted by shutdown; items stay unread', { sends: tool.sends })
         return { status: 'unsettled', key }
@@ -241,26 +252,9 @@ export class Runner {
       else log.info('run settled', fields)
       return { status: outcome.status, key, session: session.sessionId, sends: tool.sends, ...(outcome.reason ? { reason: outcome.reason } : {}) }
     } finally {
-      await typing(tool.sends === 0)
+      await typing.stop()
       reg.dispose()
       await session?.close()
-    }
-  }
-
-  /**
-   * The run's acknowledgement: the typing status in the thread (shown under the Slack thread too,
-   * where Board's mirror posted it), renewed until the run ends. A reply ends it; a run that sent
-   * nothing ends it with a one-second lease. Best effort: typing is ephemeral.
-   */
-  private keepTyping(thread: string): (clear: boolean) => Promise<void> {
-    const h = this.o.profile.handle
-    const status = (this.o.typingStatus ?? 'thinking…').slice(0, 50)
-    const show = () => h.typing(thread, status).catch(() => {})
-    void show()
-    const timer = setInterval(show, this.o.typingEveryMs ?? 90_000)
-    return async (clear) => {
-      clearInterval(timer)
-      if (clear) await h.typing(thread, status, { lease: 1 }).catch(() => {})
     }
   }
 
