@@ -58,11 +58,11 @@ Done when (first slice): the owner can talk to an agent from Slack, with public 
 | P2.4 | `respondWhen: 'mention'` | done | Board mention `@[actor]`, `@<agent>` / `@<owner>/<agent>` as text, or a thread the agent replied in |
 | P2.5 | Send governor: `sendsPerHour` (default 10) across runs | done | Counted from the board (the agent's messages in chat and events in the last hour); at the cap the batch waits unread; tested across a restart |
 | P2.6 | `agentd doctor` | done | Read-only report per agent; exit 1 on a blocking problem |
-| P2.7 | Memory sync (board as the source of truth, files as a cache) | todo | |
+| P2.7 | Memory: record-only (Claude Code manages it; agentd records it to the board, one way) | done (unverified, FU69–FU72) | `src/memory`: Claude Code's auto-memory folder for the session cwd (`<config>/projects/<cwd with non-alphanumerics as ->/memory`, or `memory.dir`) scanned at startup and after each settled run (bounded, text only, no links followed, secret-looking files skipped and logged by path and reason); one message per file in `<agent>/memory` (idempotent ID, labels for path, sha256, size, mtime, shared), edited in place with revision CAS, labelled deleted when it goes, long files attached; always private to the owner (team agents get their own lock on `<agent>/memory/`, tested on `vb serve`); never mirrored, never the model's, never in a prompt; failures are warnings with backoff after the settle; `memory.record: false`; `doctor` shows it. Decision 2026-12-16 |
 | P2.8 | Timers (`clock` profile posts) | todo | |
 | P2.9 | Dead-man switch | todo | |
 | P2.10 | Quiet hours | todo | Not needed for the first slice |
-| P2.11 | Dreaming (memory consolidation runs) | todo | F7 |
+| P2.11 | Memory sync ("board is truth, files are a cache") and dreaming | moved | Future features F9 and F7, owner decision 2026-12-16 |
 
 ## Follow-ups
 
@@ -138,6 +138,10 @@ Found during the build. Add a row; do not fix out of scope.
 | FU66 | Owner's real Slack run | The Vercel app's mirror announcement (`by.profile: slack-T…:user:B…`, `author.handle: slack/vercel`, `name: Vercel`, `verified: true`, no `person`) was classed an unlinked Slack user and got the `/vercel login` notice. **Fixed:** new author class `bot` for mirror messages whose Slack ID isn't a person's (U…/W…; B… and `slack:system` are bots; 0.81 keeps no bot marker on actors): never trusted or run (even under `anyone`), no notice, logged `no run: bot or app message, ignored`. Link notices go only to mirrored people without `author.person`. An echo of the agent's own reply would arrive as a bot post and is ignored the same way (tested) | done |
 | FU67 | Owner's real Slack use | After every agent reply in a Slack thread, "thinking…" showed again and lingered after the run. Cause: Slack takes the status down when the app posts, or after about two minutes, whatever the board lease; in 0.81 no typing call stops it (`typing` docs: "No call stops it"), and the client drops an empty status (Slack then shows "Typing…"). agentd's 90 s renewal kept firing after the reply, and the end-of-run "clear" (a 1 s lease) sent the status again. **Fixed** (`src/runs/typing.ts`): renewals stop and a call in flight is awaited as soon as the turns end (follow-up included), before anything settles, on every path (sent, silent, failed, timeout, outage, shutdown); a send waits for a call in flight, and the status is set again only at a renewal at least 20 s after the last send while the turn still runs; at the end a thread no platform shows (`targets` empty) gets a 1 s lease, a mirrored one gets no call (the reply took it down, or Slack's two minutes run out after a silent run); no typing for batches the gate or the hourly cap skip. Unverified: a status set mid-turn after an interim reply, when the turn then ends without another post, lingers up to two minutes in Slack | done |
 | FU68 | Owner's real Slack use | An agent with `cwd` set to a project checkout answered code questions from Slack on the hosted board (FU64 in real use) | done |
+| FU69 | Memory (P2.7) | Claude Code's memory folder on the owner's Mac is `~/.claude/projects/<cwd with every non-alphanumeric as ->/memory` for the session's cwd as agentd passes it (from the SDK's d.ts and source, not seen on macOS; macOS paths are Unicode-normalized first; whether a symlinked cwd is resolved first is unknown). Symptom: `doctor` says `memory: … not there` while Claude Code has memories (`ls ~/.claude/projects/*/memory`); fix: set `memory.dir` | todo |
+| FU70 | Memory (P2.7) | Sessions agentd runs through the adapter write auto-memory at all (it may depend on the owner's settings, `autoMemoryEnabled`, or server-side defaults). Symptom: `<agent>/memory` stays empty and `doctor` shows 0 files after runs that should have remembered something | todo |
+| FU71 | Memory (P2.7) | `autoMemoryDirectory` is read from the user settings (`<config>/settings.json`) only; a local project setting (`.claude/settings.local.json` in the cwd) or managed policy could also set it. Symptom: as FU69; fix: `memory.dir` | todo |
+| FU72 | Memory (P2.7) | Board details on hosted: labels (≤ 256 bytes, no control characters) and `upload` of a text attachment for a long memory file; `revision` CAS on edit. Symptom: `could not record the agent's memory` warnings with `invalid_request` or `revision_conflict` every time | todo |
 
 ## Future features
 
@@ -149,7 +153,8 @@ Found during the build. Add a row; do not fix out of scope.
 | F4 | Antigravity harness driver | later | ACP support unconfirmed |
 | F5 | Control-plane Vercel project for GitHub / Linear sync | later | Mirror-only for now |
 | F6 | Credential proxy | later | Planned hardening in the design |
-| F7 | Dreaming (memory consolidation runs) | 2 | |
+| F7 | Dreaming (memory consolidation runs) | later | Moved out of Phase 2 (owner decision 2026-12-16) |
+| F9 | Memory sync, "board is truth, files are a cache" (memory written back from the board to the harness) | later | Replaced in Phase 2 by record-only memory (P2.7); owner decision 2026-12-16 |
 | F8 | Shared Slack channel for several agents, addressed by name: one shared board channel mirrored to one Slack channel; each agent follows it and runs only on `@<agent>` or in a thread it already replied in (reuses `respondWhen: 'mention'`); needs agents posting in a shared channel, and private and team agents must not share one | later | Owner decision 2026-12-15: stay with one Slack channel per agent for now; possible later |
 
 ## Open questions for the owner
@@ -168,7 +173,7 @@ Found during the build. Add a row; do not fix out of scope.
 | --- | --- |
 | 2026-12-14 | One persistent host; many agents in one daemon; Claude Code only first |
 | 2026-12-14 | Slack through the Board-managed mirror only; no control-plane project |
-| 2026-12-14 | Board is the source of truth for memory; files are a cache |
+| 2026-12-14 | Board is the source of truth for memory; files are a cache (superseded 2026-12-16) |
 | 2026-12-14 | Full auto, no sandbox initially |
 | 2026-12-14 | Skills and user MCP servers come from the harness's own configuration; the daemon only injects its toolkit MCP server |
 | 2026-12-14 | Run key = hash(agent, thread, batch message IDs), reused from a `running` record; every send carries idempotency key `agentd-<key>-<n>`; interrupted runs repeat at startup (see `docs/architecture.md`) |
@@ -178,4 +183,5 @@ Found during the build. Add a row; do not fix out of scope.
 | 2026-12-15 | Full auto stays the default (`bypassPermissions`, the owner's Claude Code config); `env`, `settingSources` and `permissionMode` are there to narrow it. Documented as "anything your Claude Code can do, the agent can do, auto-approved" |
 | 2026-12-15 | Phase 2 trust defaults (the safer choice, configurable): a private agent answers its owner only, a team agent the team; `anyone` is opt-in and warned; `author.person` counts only under Board's mirror principal; `allow` takes exact actor IDs, not emails; `respondWhen: 'always'` for an agent's own chat; a once-a-day `/vercel login` notice to unlinked Slack users (on by default); Slack for a private agent needs `acknowledgePublic`; agentd never removes or replaces a sync; at `sendsPerHour` messages wait unread rather than being dropped, and notices count toward it |
 | 2026-12-15 | One Slack channel per agent for now; shared channels with mentions are backlog |
+| 2026-12-16 | Memory is Claude Code's: it manages the agent's memory itself (all sessions run on one Mac with the owner's settings), and agentd adds no second memory layer to the agent's context. agentd records Claude Code's memory to the board, one way, for durability and visibility (`<agent>/memory`, always private to the owner). Phase 2 is now: record-only memory, then timers, the dead-man switch, quiet hours; memory sync and dreaming are future features |
 | 2026-12-14 | Cross-process tests share one `local()` folder between test and daemon (works; ~3 s wake latency) rather than `vb serve` |

@@ -460,6 +460,48 @@ agents: {
   thread's session`), without a failed run. Two agents may share a `cwd`.
 - `agentd doctor` and the `agent profile ready` log line show each agent's `cwd`.
 
+## Memory
+
+Claude Code manages each agent's memory itself, as it does for your own sessions (its
+auto-memory folder, `~/.claude/projects/<the cwd, with every character that isn't a letter or
+digit as ->/memory/`, or your settings' `autoMemoryDirectory`). agentd adds no memory of its own
+and never puts memory in a prompt. It **records** that folder to the board, one way, so it is
+kept and you can read it there:
+
+- At startup and after each settled run, agentd reads the folder (at most 200 files, 1 MB each,
+  8 MB in all; text only; links are not followed) and keeps one message per file in
+  `<agent>/memory`: the file's text in a code block, with labels `agentd.memory.path`, `.sha256`,
+  `.size`, `.mtime`, `.at` (when recorded) and `.shared`. A changed file's message is edited in
+  place; a deleted file's message is labelled `agentd.memory.deleted`, not removed; a file over
+  the 10,000-character message limit is attached to a reply instead. It never writes to the
+  folder. A failure to record is a warning, retried with a backoff; it never touches a run.
+- `<agent>/memory` is **always closed to everyone but you**, whatever the agent's `visibility`: a
+  private agent's lock covers it, and a team agent's gets a lock of its own on
+  `<agent>/memory/` (the most specific grant wins, so the rest of `<agent>/` stays open to the
+  team). If that lock can't be made (it takes a team Owner on a hosted board), nothing is
+  recorded and the log says why. It is never mirrored to Slack, and the model's `board` tool
+  can't reach it. On a `dir` board there is no one to keep out, and no lock.
+- `agentd.memory.shared: true` marks an agent with `cwd`: your own Claude Code sessions in that
+  checkout (and any other agent there) use the same memory folder.
+- Files that look like secrets are skipped and logged by path and reason (never their content):
+  `.env`-like names, key files, private keys, and common token formats. **This is a filter, not
+  a guarantee**: don't keep secrets in memory.
+
+```ts
+agents: {
+  assistant: {
+    instructions: '…',
+    memory: { record: false },            // record nothing (default: true)
+    // memory: { dir: '~/somewhere/memory' },  // if the folder isn't where agentd looks
+  },
+},
+```
+
+`agentd doctor` shows each agent's memory folder (and where that came from), how many files are
+there and how many are skipped, and how many are recorded on the board and when. If it says the
+folder isn't there although Claude Code has memories, find it (`ls ~/.claude/projects/*/memory`)
+and set `memory.dir` (TRACKER FU69).
+
 ## What the agent can do
 
 Anything your Claude Code can do, the agent can do, with every permission auto-approved. The
@@ -513,14 +555,16 @@ shell could read the board's files directly (TRACKER FU17).
 - Slack through Board's mirror: the sync asked for at startup, the accept command logged, checked
   until active; typing as the acknowledgement; the 10,000-character limit; `respondWhen:
   'mention'`; one notice a day to unlinked Slack users; `sendsPerHour` counted from the board.
+- Record-only memory: Claude Code's memory folder recorded to `<agent>/memory` (private to you).
 - `agentd doctor`.
 - `agentd start` with graceful shutdown on SIGINT/SIGTERM (an in-flight run is cancelled and its
   items stay unread).
 
 ## Not implemented yet
 
-Memory, timers, policy, outbox, work sessions and ops (`src/memory`, `src/timers`, … are stubs);
-`agentd status`; Phase 2's memory sync, timers, dead-man switch, quiet hours and dreaming; the
+Timers, policy, outbox, work sessions and ops (`src/timers`, … are stubs); `agentd status`;
+Phase 2's timers, dead-man switch and quiet hours; memory sync back from the board and dreaming
+(future features); the
 Slack mirror is built but has not run against Board's real mirror (S6); replying outside `<agent>/chat` and `<agent>/events`; sandboxing;
 a launchd package. Tests never prompt the real Claude Code adapter: they use a mock ACP agent
 (`test/mock-agent.ts`); the real adapter was only started up to `initialize`.

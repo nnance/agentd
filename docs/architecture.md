@@ -16,6 +16,7 @@ agentd start
                    ├─ RunRecords          `<agent>/runs`: the durable run state
                    ├─ BoardTool           `vb()` on the agent's narrowed handle, with guards
                    └─ HarnessDriver       ACP over stdio, one adapter process per run (src/harness)
+            MemoryRecorder (src/memory)   Claude Code's memory folder → `<agent>/memory`, one way
 ```
 
 Three rules hold throughout:
@@ -223,12 +224,68 @@ characters (the board's limit, `text_too_long`) with "split it into several repl
 rules tell the model the limit and Slack-friendly formatting (no tables or headings). Slack
 reactions don't reach the board, so nothing depends on them.
 
+## Memory (record-only)
+
+Claude Code manages the agent's memory itself (owner decision 2026-12-16: every session runs on
+one Mac with the owner's settings); agentd adds no memory layer to the agent's context and never
+reads memory into a prompt. It records the memory folder to the board, one way, for durability
+and visibility (`src/memory`).
+
+**Where the folder is.** From the installed SDK (`@anthropic-ai/claude-agent-sdk` 0.3.341, which
+the claude-agent-acp 0.117 adapter runs Claude Code through): `sdk.d.ts`, setting
+`autoMemoryDirectory`, "When unset, defaults to `~/.claude/projects/<sanitized-cwd>/memory/`"
+(and it is ignored from checked-in project settings); `sdk.mjs` sanitizes with
+`replace(/[^a-zA-Z0-9]/g, "-")`, and a name over 200 characters keeps its first 200 plus
+`-<hash>` (agentd finds that one by prefix); `CLAUDE_CODE_PROJECT_DIR_NAME` overrides the name;
+the adapter's `paths.js` puts the configuration folder at `CLAUDE_CONFIG_DIR` or `~/.claude`. The
+cwd is the session's: the agent's `cwd`, or agentd's home for it. Order: the agent's
+`memory.dir`, the user settings' `autoMemoryDirectory`, the default. Not yet seen on the owner's
+Mac (TRACKER FU69–FU71). The agent home's `CLAUDE.md` is agentd's own (generated) and is not
+recorded; a project checkout's `CLAUDE.md` is the project's, not memory.
+
+**When.** Once at startup, and after each settled run (`sent`, `silent`, `failed`), never
+before: `kick()` returns at once, records run one at a time, and a failure is a warning with a
+backoff (1 min doubling to 30 min). A run's settle never waits on it.
+
+**What.** A bounded, read-only scan (200 files, 1 MB each, 8 MB in all, depth 4; UTF-8 text
+only; symbolic links never followed, nor a real path outside the folder). Files that look like
+secrets (`.env`-like names, key files, private keys, common token formats, `NAME_TOKEN=…`
+assignments) are skipped and logged by path and reason, never content: a filter, not a
+guarantee. Each file is one root message in `<agent>/memory`, posted with the idempotent client ID
+`agentd-memory-<sha256(agent, path)[0:32]>` and `noSync`, its text the file in a code fence
+longer than any backtick run inside (so `@handles` in memory stay text, not mentions). Labels:
+`agentd.memory` (marker), `.path`, `.sha256`, `.size`, `.mtime`, `.at`, `.shared`, `.attached`,
+`.deleted`. A changed file is edited in place with the revision read (`edit(id, text, {
+revision })`; a conflict is retried at the next record) and relabelled; a file that goes is
+labelled `.deleted` (the message and its history stay; a missing folder deletes nothing); one
+that comes back is relabelled. A file whose message would pass 10,000 characters gets a short
+stub, and each version is uploaded and attached to a reply in its thread (one per version; the
+board takes 4 MB per upload in one request). Labels only, no schema: no version bump.
+
+**Privacy.** `<agent>/memory` is always closed to everyone but the owner. Board grants combine
+by the most specific pattern first: "an exact channel, then the longest subtree, then `*`"
+(0.81 docs, "How grants combine"; `{ '*': 'all', 'security/': [] }` hides one subtree). So:
+a private agent's `<agent>/` lock already covers it; a team agent's open `<agent>/` gets a lock of
+its own, `createChannel('<agent>/memory', { private: true })` through `ensurePrivate` (a grant
+letting the owner in at `<agent>/memory/`, one closing it to everyone; found on later starts),
+tested on `vb serve`'s grants (`explain` for another user: nothing; `<agent>/chat`: still
+readable). If it can't be made private (not a team Owner, or the channel is already there open),
+that agent records nothing and the log says why. A `dir` board has no people: no lock. The
+memory channel is never mirrored (`checkSync` refuses a memory channel), and the model's handle
+(`toolCan`: `<agent>/chat` and `<agent>/events` only) can't reach it. The profile handle doesn't
+follow it, so records never wake the agent.
+
+**Shared.** `agentd.memory.shared: true` for an agent with `cwd`: the owner's own interactive
+sessions in that checkout use the same folder, as does any other agent with the same `cwd`.
+
 ## `agentd doctor`
 
 Reads only (no writes, no prompt to the harness): the board identity and owner; per agent its
 visibility against the grants (lock or not, every grant reaching `<agent>/`), `respondTo`,
 `allow`, `respondWhen`, sends in the last hour against `sendsPerHour`, the Slack mirror's state
-with the accept or create command, and the harness's login state. Exits 1 on anything that blocks
+with the accept or create command, the memory folder (where it came from, files there and
+skipped) and what `<agent>/memory` holds (files recorded, last record time; a problem if it is
+open to the team), and the harness's login state. Exits 1 on anything that blocks
 an agent: no board access, visibility that startup would refuse, a mirror that is missing,
 pending, paused or elsewhere, a harness not logged in.
 
