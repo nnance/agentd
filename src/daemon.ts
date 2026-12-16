@@ -216,6 +216,8 @@ export class Daemon {
           onListening: () => {
             backoff = initialMs
             firstAttempt()
+            // The first memory record, once the agent is listening: never in the way of startup.
+            this.memory.get(name)?.kick()
           },
           onItem: async (item, sig) => {
             const result = await runner.run(item, sig)
@@ -327,8 +329,8 @@ export class Daemon {
       log: log.child({ agent: name, component: 'memory' }),
       ...(this.opts.memoryRetry ? { retry: this.opts.memoryRetry } : {}),
     })
+    // The first record waits until the agent's inbox is listening (see `supervise`).
     this.memory.set(name, recorder)
-    recorder.kick()
   }
 
   /** Stops the loops; an in-flight run is cancelled and its items stay unread. */

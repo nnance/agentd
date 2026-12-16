@@ -107,12 +107,16 @@ describe('agent cwd', () => {
   })
 
   it('two agents can share a checkout', async () => {
-    const { project, team, owner, start } = setup()
+    const { project, team, owner, start, logs } = setup()
     await start({ agents: ['assistant', 'reviewer'], agent: { cwd: project } })
     const a = await owner.post('assistant/chat', 'hi a')
     const b = await owner.post('reviewer/chat', 'hi b')
-    await waitFor(async () => (await repliesBy(team, a.id, AGENT)).length === 1, 'assistant reply')
-    await waitFor(async () => (await repliesBy(team, b.id, 'board:client:reviewer')).length === 1, 'reviewer reply')
+    // On a timeout, say what the daemon logged above info (a flake seen once on macOS CI).
+    const explain = (e: unknown) => {
+      throw new Error(`${String(e)}\n${JSON.stringify(logs.filter((l) => l.level !== 'info'), null, 1)}`)
+    }
+    await waitFor(async () => (await repliesBy(team, a.id, AGENT)).length === 1, 'assistant reply').catch(explain)
+    await waitFor(async () => (await repliesBy(team, b.id, 'board:client:reviewer')).length === 1, 'reviewer reply').catch(explain)
   })
 
   it('a missing folder or a file is a config error naming the agent', () => {

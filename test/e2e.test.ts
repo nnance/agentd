@@ -467,11 +467,16 @@ describe('daemon end to end: code review', () => {
 
   it('two agents each answer in their own channel, as themselves', async () => {
     const { team, owner, start } = sharedBoard()
-    await start({ config: { agents: ['alpha', 'beta'] } })
+    const logs: Record<string, unknown>[] = []
+    await start({ config: { agents: ['alpha', 'beta'] }, log: createLogger({}, { write: (l) => logs.push(JSON.parse(l) as Record<string, unknown>) }) })
     const a = await owner.post('alpha/chat', 'to alpha')
     const b = await owner.post('beta/chat', 'to beta')
-    await waitFor(async () => (await repliesBy(team, a.id, 'board:client:alpha')).length === 1, 'alpha reply')
-    await waitFor(async () => (await repliesBy(team, b.id, 'board:client:beta')).length === 1, 'beta reply')
+    // On a timeout, say what the daemon logged above info (a flake seen once on macOS CI).
+    const explain = (e: unknown) => {
+      throw new Error(`${String(e)}\n${JSON.stringify(logs.filter((l) => l.level !== 'info'), null, 1)}`)
+    }
+    await waitFor(async () => (await repliesBy(team, a.id, 'board:client:alpha')).length === 1, 'alpha reply').catch(explain)
+    await waitFor(async () => (await repliesBy(team, b.id, 'board:client:beta')).length === 1, 'beta reply').catch(explain)
     expect((await team.thread(a.id)).replies.map((m) => m.by.actor)).toEqual(['board:client:alpha'])
     expect((await team.thread(b.id)).replies.map((m) => m.by.actor)).toEqual(['board:client:beta'])
   })
