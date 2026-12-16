@@ -124,6 +124,7 @@ credential, never from names, handles, labels or text. References are @vercel/bo
 | owner | `by.profile` null and `by.principal` = the owner (`owner.actor`, else the daemon's principal); or Board's mirror with `author.person` = the owner | owner, team, anyone |
 | teammate | `by.profile` null and `author.kind === 'person'` (another person on the team); or Board's mirror with `author.person` set to someone else | team, anyone (or listed in `allow`) |
 | event | another profile of the owner's principal or of the daemon's credential (`+clock`, `+other-agent`); on a `dir` board, any `board:client:<name>` | always, labelled "not your owner speaking" |
+| bot | Board's mirror, with a Slack ID in the profile that isn't a person's (people are `U…`/`W…`; bots `B…`, as in `slack-T…:user:B…`; Slack itself `slack:system`). 0.81 keeps no bot marker on actors: the import's `isBot` stays in the sync | never; no link notice; logged `no run: bot or app message, ignored` |
 | unverified | everything else: a Slack user Board's mirror imported without `author.person` (no `/vercel login` in Slack); a platform user imported by any other sync, whatever `person` it claims; deployments, apps, other people's agent profiles | anyone (or the exact `by.actor` in `allow`) |
 
 **Board's mirror.** Its messages are written by the principal `vercel:project:board-sync:production`
@@ -144,6 +145,18 @@ another principal's `syncImport` with `person` set to the owner is stored as giv
 deployment's own sync, a teammate's script, or a preview deployment of a project named like the
 mirror (`…:board-sync:preview`) are all unverified. Display names and handles are never read for
 identity: a teammate named "Owner" is still a teammate.
+
+**Bots and apps through the mirror.** When a mirror is accepted, the Vercel app posts an
+announcement in Slack ("This channel now mirrors `claude/chat` on the board … `/vercel board sync
+stop syn_…`"), and the mirror brings it to the board as (owner's run, 2026-12-16):
+`by.principal: "vercel:project:board-sync:production"`, `by.profile: "slack-T09…:user:B0CSSC75EDR"`,
+`author.kind: "external"`, `platform: "slack"`, `handle: "slack/vercel"`, `name: "Vercel"`,
+`verified: true`, no `person`. It is a `bot`: never a run, even under `respondTo: 'anyone'`, and
+never the link notice (which goes only to mirrored people, `U…`/`W…`, without `author.person`).
+**Self-loop:** the agent's replies are board messages by its own actor (`self`, never a run); the
+mirror posts them to Slack as the Vercel app and keeps their copies (`syncCopies`), so they should
+not come back. If one ever did, it would arrive as a Slack bot post (`B…`), which is ignored the
+same way: no second run, no notice (tested).
 
 **Owner ID.** `owner.actor` is compared exactly, so at startup (and in `doctor`) it must be an
 actor ID of the board's form (`vercel:…` hosted, `local:…` on `vb serve`, `board:…` on `local()`):

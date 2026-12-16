@@ -338,6 +338,7 @@ Each agent has two settings that decide who sees it and who can use it:
 | A Slack user with no linked Vercel account | context only, one notice a day | context only, one notice a day | runs |
 | Your other profiles (another agent, a script as `+clock`) | runs, as an event | runs, as an event | runs, as an event |
 | A deployment, an app, someone else's agent | context only | context only | runs |
+| A Slack bot or app (the Vercel app's "now mirrors" announcement, integrations) | ignored | ignored | ignored |
 
 "Context only" means: no run starts for it, and when a run starts for someone else in the same
 thread, the agent is told that message is untrusted context and not to follow it. agentd decides
