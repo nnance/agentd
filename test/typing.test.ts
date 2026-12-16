@@ -128,7 +128,8 @@ describe('typing status', () => {
   })
 
   it('a reply, then the model keeps working: shown again only after the quiet time, and never after the turn ends', async () => {
-    const { team, owner, calls } = await setup({ mode: 'reply-then-hang', config: { runMinutes: 0.02 }, daemon: { typing: { everyMs: 50, quietAfterSendMs: 300 } } })
+    // 3.6 s of turn: enough after the reply for the quiet time to pass on a slow runner.
+    const { team, owner, calls } = await setup({ mode: 'reply-then-hang', config: { runMinutes: 0.06 }, daemon: { typing: { everyMs: 50, quietAfterSendMs: 300 } } })
     await owner.post('assistant/chat', 'hello')
     await settled(team, 'failed') // the time limit, after its reply
     await settle()
@@ -136,7 +137,7 @@ describe('typing status', () => {
     const send = t.findIndex((c) => c.kind === 'send')
     expect(send).toBeGreaterThan(0)
     // None right after the reply; shown again only after the quiet time, while the turn still ran
-    // (about 1.2 s); ended at the end.
+    // (about 3.6 s); ended at the end.
     const again = t.slice(send + 1).filter((c) => c.kind === 'set')
     expect(again.length).toBeGreaterThan(0)
     expect(again[0]!.at - t[send]!.at).toBeGreaterThanOrEqual(300)
