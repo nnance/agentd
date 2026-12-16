@@ -83,6 +83,19 @@ const agent = z
     slack: slack.optional(),
     /** Tell an unlinked Slack user, at most once a day, to run /vercel login in Slack (default true). */
     linkNotice: z.boolean().optional(),
+    /**
+     * Recording Claude Code's own memory to the board (`<agent>/memory`, always private to you),
+     * one way. agentd never writes the memory folder and never puts memory in a prompt.
+     */
+    memory: z
+      .object({
+        /** Default true. */
+        record: z.boolean().optional(),
+        /** The memory folder, when the default (Claude Code's per-project folder for the cwd) is wrong. */
+        dir: z.string().min(1).optional(),
+      })
+      .strict()
+      .optional(),
   })
   .strict()
 
@@ -198,7 +211,8 @@ export function parseConfig(input: unknown, baseDir = process.cwd()): AgentdConf
     harnesses[id] = { ...rest, command: cmd, args: argv }
   }
   const agents: Parsed['agents'] = {}
-  for (const [agent, a] of Object.entries(c.agents)) {
+  for (const [agent, a0] of Object.entries(c.agents)) {
+    const a = a0.memory?.dir ? { ...a0, memory: { ...a0.memory, dir: abs(a0.memory.dir) } } : a0
     if (a.cwd === undefined) {
       agents[agent] = a
       continue
@@ -278,6 +292,7 @@ export function agentSettings(config: AgentdConfig, agent: string): AgentSetting
     slack: a.slack,
     linkNotice: a.linkNotice ?? true,
     cwd: a.cwd,
+    memory: { record: a.memory?.record ?? true, ...(a.memory?.dir ? { dir: a.memory.dir } : {}) },
   } satisfies AgentSettings
 }
 
@@ -303,6 +318,8 @@ export interface AgentSettings {
   linkNotice: boolean
   /** The project folder sessions run in (absolute), or undefined for agentd's home for the agent. */
   cwd: string | undefined
+  /** Recording Claude Code's memory to `<agent>/memory`; `dir` overrides the folder (absolute). */
+  memory: { record: boolean; dir?: string }
 }
 
 function isValidTimezone(tz: string): boolean {

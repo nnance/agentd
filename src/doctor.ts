@@ -8,6 +8,8 @@ import { createDriver } from './harness/index.ts'
 import { harnessLogFile } from './harness/home.ts'
 import type { HarnessDriver } from './harness/types.ts'
 import { errorText, silentLogger } from './log.ts'
+import { memoryChannel } from './memory/recorder.ts'
+import { agentMemoryDir, memoryLocked, memoryStatus } from './memory/setup.ts'
 import { sentInLastHour } from './runs/governor.ts'
 import { checkSync, type SyncApi } from './slack/sync.ts'
 
@@ -107,6 +109,17 @@ export async function doctor(config: AgentdConfig, o: DoctorOptions = {}): Promi
           else problem(name, `can't list the Slack mirrors (${st.error}); make one with \`${st.command}\``)
         }
       } else out('  slack: not configured')
+      // Memory: recorded from Claude Code's folder to the board, one way.
+      if (!s.memory.record) out('  memory: not recorded (memory.record: false)')
+      else {
+        const info = agentMemoryDir(s, config.home)
+        const m = await memoryStatus(team, name, info)
+        const from = info.from === 'config' ? 'memory.dir' : info.from === 'settings' ? "Claude Code's autoMemoryDirectory" : "Claude Code's default for the cwd"
+        out(`  memory: ${m.dir} (${from})${m.exists ? `: ${m.files} file(s), ${m.skipped} skipped` : ': not there (no memory written yet, or the folder is elsewhere: set memory.dir)'}`)
+        out(`  memory on the board (${memoryChannel(name)}): ${m.boardError ? `unknown (${m.boardError})` : `${m.recorded ?? 0} file(s) recorded, last ${m.lastRecordedAt ?? 'never'}`}`)
+        if (grants && config.board.kind !== 'dir' && (await channelExists(team, memoryChannel(name))) && !memoryLocked(grants, name))
+          problem(name, `${memoryChannel(name)} is open to the team; an agent's memory must be closed to everyone but you. Close it: \`${cli(`grants create --user <your email> --can '${memoryChannel(name)}/=all'`)}\` then \`${cli(`grants create --everyone --can '${memoryChannel(name)}/=none'`)}\`, or delete the channel`)
+      }
       // The harness's login.
       const driver = o.driver?.(name) ?? createDriver(s.harnessId, s.harness, silentLogger, { logFile: harnessLogFile(config.home, name) })
       try {

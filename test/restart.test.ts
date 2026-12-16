@@ -266,6 +266,44 @@ describe('daemon as a child process', () => {
     }
   }, 120_000)
 
+  // Record-only memory under a team agent, against vb serve's real grants: grants combine by the
+  // most specific pattern first, so a lock at `assistant/memory/` closes the memory under an
+  // `assistant/` the team can read.
+  it('memory: a team agent\'s <agent>/memory is closed to everyone but the owner; its chat stays open; a restart writes no grant', async () => {
+    const dir = tempDir()
+    dirs.push(dir)
+    const vb = await vbServe(dir)
+    try {
+      mkdirSync(join(dir, 'memory', 'assistant'), { recursive: true })
+      writeFileSync(join(dir, 'memory', 'assistant', 'MEMORY.md'), '- the owner prefers pnpm\n')
+      const path = join(dir, 'agentd.config.ts')
+      writeFileSync(path, `export default ${JSON.stringify(testConfig(dir, { board: { name: 'test', url: vb.url } }), null, 2)}\n`)
+      const d1 = await startDaemon(path, vb.env)
+      const team = vb.client()
+      const memoryMessages = async () => (await team.threads({ channel: 'assistant/memory', limit: 10 })).threads
+      await waitFor(async () => (await memoryMessages()).length === 1, 'memory recorded', 30_000)
+      expect(d1.stderr()).toMatch(/"msg":"recording the agent's memory".*"privacy":"made private"/)
+      const reaching = (await team.grants()).filter((g) => Object.keys(g.can).some((at) => at.startsWith('assistant')))
+      expect(reaching.map((g) => [g.principals.map((p) => p.kind), g.can])).toEqual([
+        [['user'], { 'assistant/memory/': 'all' }],
+        [['everyone'], { 'assistant/memory/': [] }],
+      ])
+      expect((await team.explain('assistant/memory', { user: 'someone-else' })).can).toEqual([])
+      expect((await team.explain('assistant/memory')).can).toContain('read')
+      expect((await team.explain('assistant/chat', { user: 'someone-else' })).can).toContain('read')
+      d1.child.kill('SIGTERM')
+      expect(await d1.exited).toEqual({ code: 0, signal: null })
+      const before = (await team.grants()).length
+      const d2 = await startDaemon(path, vb.env)
+      await waitFor(() => /"msg":"recording the agent's memory".*"privacy":"private \(lock /.test(d2.stderr()), 'lock found on restart', 30_000)
+      expect((await team.grants()).length).toBe(before)
+      d2.child.kill('SIGTERM')
+      expect(await d2.exited).toEqual({ code: 0, signal: null })
+    } finally {
+      await vb.stop()
+    }
+  }, 120_000)
+
   // Hosted mode with no credentials. Nothing reaches the network: the SDK finds no login first.
   it('hosted, not logged in: exits 1 at startup, naming vercel login, BOARD_TOKEN and where the team comes from', async () => {
     const dir = tempDir()

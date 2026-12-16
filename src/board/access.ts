@@ -140,9 +140,9 @@ export type PrivacyState =
  * under `<agent>/` that is already there without the lock is refused, not closed: what was
  * posted there was readable by the team, and closing it is the owner's call (the error says how).
  */
-export async function ensurePrivate(team: Board, agent: string, me: BoardIdentity, cli: Cli): Promise<PrivacyState> {
+export async function ensurePrivate(team: Board, agent: string, me: BoardIdentity, cli: Cli, alternative?: string): Promise<PrivacyState> {
   const pattern = `${agent}/`
-  const turnOff = `Or set visibility: 'team' for ${agent} in the config (or board.private: false for every agent) to run with the channels open to everyone on the team.`
+  const turnOff = alternative ?? `Or set visibility: 'team' for ${agent} in the config (or board.private: false for every agent) to run with the channels open to everyone on the team.`
   let grants: GrantView[]
   try {
     grants = await team.grants()

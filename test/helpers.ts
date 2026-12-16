@@ -69,7 +69,7 @@ export function testConfig(dir: string, opts: TestConfigOptions = {}): AgentdCon
       },
     },
     defaults: { harness: 'claude-code', limits: { runMinutes: opts.runMinutes ?? 1, sendsPerRun: opts.sendsPerRun ?? 5 } },
-    agents: Object.fromEntries((opts.agents ?? ['assistant']).map((a) => [a, { instructions: `You are ${a}, a helpful test agent.`, ...opts.agent }])),
+    agents: Object.fromEntries((opts.agents ?? ['assistant']).map((a) => [a, { instructions: `You are ${a}, a helpful test agent.`, memory: { dir: join(dir, 'memory', a) }, ...opts.agent }])),
     home: join(dir, 'agentd-home'),
     debounceMs: opts.debounceMs ?? 0,
   }

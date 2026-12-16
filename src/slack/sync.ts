@@ -9,6 +9,7 @@ import type { ManagedSyncView } from '@vercel/board'
 import { boardErrorInfo } from '../board/access.ts'
 import type { SlackConfig } from '../config/index.ts'
 import { errorText, type Logger } from '../log.ts'
+import { isMemoryChannel } from '../memory/recorder.ts'
 
 /** The calls this module makes, so tests can stand in for Vercel's board. */
 export interface SyncApi {
@@ -100,6 +101,8 @@ function stateOf(s: ManagedSyncView): SyncState {
  * is asked for (it comes back pending); a failure to ask is not thrown: the state says what to run.
  */
 export async function checkSync(api: SyncApi, boardChannel: string, cfg: SlackConfig, opts: { create: boolean; board: string }): Promise<SyncState> {
+  // An agent's memory is the owner's only: never mirrored anywhere.
+  if (isMemoryChannel(boardChannel)) throw new Error(`refusing to mirror ${boardChannel} with Slack: an agent's memory channel is never mirrored`)
   const command = syncCommand(boardChannel, cfg, opts.board)
   let existing: ManagedSyncView[]
   try {

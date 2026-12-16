@@ -9,6 +9,8 @@ import { agentHome, harnessLogFile, prepareAgentDir, prepareHome } from './harne
 import type { HarnessDriver } from './harness/types.ts'
 import { InboxLoop } from './ingest/loop.ts'
 import { createLogger, errorText, type Logger } from './log.ts'
+import { MemoryRecorder, memoryChannel } from './memory/recorder.ts'
+import { agentMemoryDir, ensureMemoryChannel, memoryShared } from './memory/setup.ts'
 import { contextRules, systemPrompt } from './runs/prompt.ts'
 import { RunRecords } from './runs/records.ts'
 import { Runner, type RunnerOptions, type RunResult } from './runs/runner.ts'
@@ -39,6 +41,8 @@ export interface DaemonOptions {
   syncRecheckMs?: number
   /** The typing status's timings (tests): renewal, and the quiet after a send. */
   typing?: { everyMs?: number; quietAfterSendMs?: number }
+  /** Backoff after a failed memory record. Default 1 min doubling to 30 min. */
+  memoryRetry?: { initialMs: number; maxMs: number }
 }
 
 export class Daemon {
@@ -57,6 +61,8 @@ export class Daemon {
   private starting: Promise<void> | undefined
   /** Who the daemon is on the board (set at start). */
   identity: BoardIdentity | undefined
+  /** Per agent: records Claude Code's memory to `<agent>/memory` (agents with `memory.record`). */
+  readonly memory = new Map<string, MemoryRecorder>()
 
   constructor(config: AgentdConfig, options: DaemonOptions = {}) {
     this.config = config
@@ -117,6 +123,8 @@ export class Daemon {
       if (s.respondTo === 'anyone')
         log.warn('respondTo is anyone: people the board cannot verify (any Slack user in a mirrored channel, any deployment) can drive this agent, which runs with full permissions and no sandbox', { agent: name, permissionMode: s.permissionMode })
       if (s.slack) this.startSync(name, s)
+      if (s.memory.record) await this.startMemory(name, s, identity, cli)
+      else log.info('not recording the agent\'s memory (memory.record: false)', { agent: name })
     }
     this.toolkit = new Toolkit(log.child({ component: 'toolkit' }))
     await this.toolkit.start()
@@ -209,7 +217,12 @@ export class Daemon {
             backoff = initialMs
             firstAttempt()
           },
-          onItem: async (item, sig) => outage.after(await runner.run(item, sig), profile, sig),
+          onItem: async (item, sig) => {
+            const result = await runner.run(item, sig)
+            // After the run settled, never before: a record never delays or fails a run.
+            if (result.status === 'sent' || result.status === 'silent' || result.status === 'failed') this.memory.get(name)?.kick()
+            return outage.after(result, profile, sig)
+          },
         })
         await loop.run(signal)
         return
@@ -282,6 +295,42 @@ export class Daemon {
     }
   }
 
+  /**
+   * Readies an agent's memory recording: `<agent>/memory`, closed to everyone but the owner, then
+   * a first record. One that can't be made private records nothing (a warning, not a stop).
+   */
+  private async startMemory(name: string, s: AgentSettings, identity: BoardIdentity, cli: ReturnType<typeof boardCli>): Promise<void> {
+    const { config, log } = this
+    const info = agentMemoryDir(s, config.home)
+    const channel = memoryChannel(name)
+    try {
+      const st = await ensureMemoryChannel(this.board!.team, name, s, config.board.kind, identity, cli)
+      if (st.state === 'private' && st.alsoLetIn.length) log.warn('grants also let others into the agent\'s memory channel', { agent: name, grants: st.alsoLetIn })
+      log.info('recording the agent\'s memory', {
+        agent: name,
+        dir: info.dir,
+        from: info.from,
+        channel,
+        privacy: st.state === 'local' ? 'local board (no locking)' : st.state === 'agent-lock' ? `the agent's lock on ${name}/` : st.state === 'made' ? 'made private' : `private (lock ${st.lock})`,
+        shared: memoryShared(s),
+      })
+    } catch (e) {
+      const access = accessError(e, config.board)
+      log.warn('not recording the agent\'s memory: its channel could not be made private', { agent: name, channel, error: errorText(e, 300), ...(e instanceof Error && 'fix' in e ? { fix: (e as { fix: string }).fix } : access ? { fix: access.fix } : {}) })
+      return
+    }
+    const recorder = new MemoryRecorder({
+      agent: name,
+      handle: () => this.board!.team.as(name),
+      dir: info.dir,
+      shared: memoryShared(s),
+      log: log.child({ agent: name, component: 'memory' }),
+      ...(this.opts.memoryRetry ? { retry: this.opts.memoryRetry } : {}),
+    })
+    this.memory.set(name, recorder)
+    recorder.kick()
+  }
+
   /** Stops the loops; an in-flight run is cancelled and its items stay unread. */
   async stop(): Promise<void> {
     this.log.info('stopping')
@@ -289,6 +338,7 @@ export class Daemon {
     await this.starting?.catch(() => {})
     await Promise.all(this.workers)
     await Promise.all(this.checks)
+    await Promise.all([...this.memory.values()].map((m) => m.stop()))
     await this.toolkit?.stop()
     if (!this.opts.board) await this.board?.close()
     this.log.info('stopped')
