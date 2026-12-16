@@ -27,8 +27,11 @@ export const BOARD_MIRROR_PRINCIPAL = 'vercel:project:board-sync:production'
  * - `event`: another profile of the owner's (another agent, a clock, a script): events, not the owner speaking.
  * - `unverified`: anyone else: a Slack user who has not linked a Vercel account, a deployment, an
  *   app, another person's agent, or a platform user imported by any sync other than Board's.
+ * - `bot`: a Slack bot or app that Board's mirror brought in (the Vercel app's "This channel now
+ *   mirrors …" announcement, other integrations, and any echo of a bot post). Never trusted, never
+ *   told to link an account.
  */
-export type AuthorClass = 'self' | 'owner' | 'teammate' | 'event' | 'unverified'
+export type AuthorClass = 'self' | 'owner' | 'teammate' | 'event' | 'unverified' | 'bot'
 
 export interface Author {
   class: AuthorClass
@@ -56,6 +59,12 @@ export interface TrustContext {
   mirrorPrincipal?: string
 }
 
+/** Whether a mirrored profile (`slack-<team>:user:<id>`, `slack:user:<id>`) is a Slack person: their IDs start with U or W. */
+export function isSlackHuman(profile: string | null): boolean {
+  const id = /:user:([A-Z0-9]+)$/.exec(profile ?? '')?.[1]
+  return id !== undefined && (id.startsWith('U') || id.startsWith('W'))
+}
+
 /** The principal part of an actor ID: `vercel:user:u_1+fx` → `vercel:user:u_1`. */
 export function principalOf(actor: string): string {
   const i = actor.indexOf('+')
@@ -70,6 +79,10 @@ export function classify(m: Pick<MessageView, 'by' | 'author'>, ctx: TrustContex
 
   // Board's own Slack mirror: the Slack user's linked person, if they linked one.
   if (principal === (ctx.mirrorPrincipal ?? BOARD_MIRROR_PRINCIPAL)) {
+    // 0.81 keeps no bot marker on actors (the import's `isBot` stays in the sync), so the Slack ID
+    // in the profile says it: people are U… or W…, bots B… (`slack-T…:user:B…`), Slack itself
+    // `slack:system`. Anything that isn't a person's ID is taken for a bot.
+    if (!isSlackHuman(profile)) return { class: 'bot', actor, via: 'slack', why: 'Slack bot or app message' }
     const person = typeof a?.person === 'string' && a.person ? a.person : undefined
     if (!person) return { class: 'unverified', actor, via: 'slack', unlinkedSlack: true, why: 'Slack user without a linked Vercel account' }
     // `ActorView.verified` (routes 2487): the board checked who the writer is rather than taking
@@ -104,6 +117,7 @@ export interface TrustPolicy {
 export function isTrusted(a: Author, p: TrustPolicy): boolean {
   switch (a.class) {
     case 'self':
+    case 'bot':
       return false
     case 'owner':
     case 'event':
@@ -127,6 +141,8 @@ export function describeAuthor(a: Author, trusted: boolean): string {
       return `event from ${a.actor} (another of your owner's profiles: not your owner speaking)`
     case 'self':
       return 'you'
+    case 'bot':
+      return 'a Slack bot or app (not a person)'
     case 'unverified':
       return `${a.unlinkedSlack ? 'a Slack user without a linked Vercel account' : `unverified writer ${a.actor}`}${trusted ? ' (not verified; your owner lets them ask)' : ''}`
   }

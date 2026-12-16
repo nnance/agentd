@@ -46,6 +46,22 @@ describe('author verification', () => {
     expect([isTrusted(a, { respondTo: 'owner', allow: [] }), isTrusted(a, { respondTo: 'team', allow: [] }), isTrusted(a, { respondTo: 'anyone', allow: [] })]).toEqual([owner, team, anyone])
   })
 
+  it('the Vercel app\'s mirror announcement (a Slack bot, as seen on the owner\'s board) is a bot: never trusted, no notice', () => {
+    const announcement: M = {
+      by: { actor: `${BOARD_MIRROR_PRINCIPAL}+slack-T09ABCDEF:user:B0CSSC75EDR`, principal: BOARD_MIRROR_PRINCIPAL, profile: 'slack-T09ABCDEF:user:B0CSSC75EDR' },
+      author: { kind: 'external', platform: 'slack', handle: 'slack/vercel', name: 'Vercel', avatar: null, verified: true, via: { name: 'board-sync', environment: 'production' } } as NonNullable<MessageView['author']>,
+    }
+    const a = classify(announcement, ctx)
+    expect(a).toMatchObject({ class: 'bot', via: 'slack' })
+    expect(a.unlinkedSlack).toBeUndefined()
+    for (const respondTo of ['owner', 'team', 'anyone'] as const) expect(isTrusted(a, { respondTo, allow: [a.actor] })).toBe(false)
+    // Even a bot carrying a person (no such import expected) is a bot.
+    expect(classify({ ...announcement, author: { ...announcement.author!, person: OWNER } }, ctx).class).toBe('bot')
+    expect(classify(msg(`${BOARD_MIRROR_PRINCIPAL}+slack:system`, { kind: 'external', platform: 'slack', verified: true }), ctx).class).toBe('bot')
+    // Enterprise Grid people (W…) are people.
+    expect(classify(msg(`${BOARD_MIRROR_PRINCIPAL}+slack-T0ACME:user:W012`, { kind: 'external', platform: 'slack', verified: true }), ctx)).toMatchObject({ class: 'unverified', unlinkedSlack: true })
+  })
+
   it('the agent itself is self, never trusted', () => {
     const a = classify(msg(`${OWNER}+assistant`, { kind: 'agent' }), ctx)
     expect(a.class).toBe('self')

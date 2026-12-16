@@ -112,6 +112,40 @@ describe('trust: who starts runs', () => {
     expect(prompts(dir)).toEqual([])
   })
 
+  it('the Vercel app\'s mirror announcement (a Slack bot) starts no run and gets no notice; a person still gets one', async () => {
+    const { dir, team, start, logs } = sharedBoard()
+    await start({ config: { agent: { respondTo: 'anyone' } } })
+    const bot = await importSlack(team, 'board-sync', { user: 'B0CSSC75EDR', text: 'This channel now mirrors claude/chat on the board. Anyone here can stop it with /vercel board sync stop syn_1', slackThread: '30' })
+    await waitFor(async () => logs.some((l) => l.msg === 'no run: bot or app message, ignored'), 'bot ignored')
+    expect((await team.thread(bot)).replies).toEqual([])
+    expect(prompts(dir)).toEqual([])
+    expect(logs.find((l) => l.msg === 'no run: bot or app message, ignored')!.authors).toEqual(['bot (untrusted): Slack bot or app message'])
+  })
+
+  it('a bot message never gets the link notice; an unlinked person in the same agent still gets one', async () => {
+    const { team, start, logs } = sharedBoard()
+    await start()
+    const bot = await importSlack(team, 'board-sync', { user: 'B0CSSC75EDR', text: 'This channel now mirrors assistant/chat', slackThread: '31' })
+    await waitFor(async () => logs.some((l) => l.msg === 'no run: bot or app message, ignored'), 'bot ignored')
+    const human = await importSlack(team, 'board-sync', { user: 'U0HUMAN', text: 'hello?', slackThread: '32' })
+    await waitFor(async () => (await repliesBy(team, human, AGENT)).length === 1, 'notice to the person')
+    expect((await repliesBy(team, human, AGENT)).map((m) => m.text)).toEqual([noticeText('team')])
+    expect((await team.thread(bot)).replies).toEqual([])
+  })
+
+  it('the agent\'s own reply echoed back as a Slack bot post: no second run, no notice', async () => {
+    const { dir, team, owner, start, logs } = sharedBoard()
+    await start()
+    const root = await owner.post('assistant/chat', 'hi')
+    await waitFor(async () => (await repliesBy(team, root.id, AGENT)).length === 1, 'reply')
+    // A copy of the agent's reply, as a Slack bot post brought back by the mirror (a new thread:
+    // local() only accepts imported replies in threads synced to that Slack thread).
+    await importSlack(team, 'board-sync', { user: 'B0CSSC75EDR', text: 'ack: hi', slackThread: '33' })
+    await waitFor(async () => logs.some((l) => l.msg === 'no run: bot or app message, ignored'), 'echo ignored')
+    expect(prompts(dir)).toHaveLength(1)
+    expect(await repliesBy(team, root.id, AGENT)).toHaveLength(1)
+  })
+
   it('linkNotice: false sends none', async () => {
     const { team, start, logs } = sharedBoard()
     await start({ config: { agent: { linkNotice: false } } })

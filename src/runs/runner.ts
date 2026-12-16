@@ -107,7 +107,8 @@ export class Runner {
       if (persons.length) Object.assign(fields, { owner: this.o.gate.trust.owner, persons })
       const fresh = persons.filter((p) => !this.refusedPersons.has(p))
       for (const p of fresh) this.refusedPersons.add(p)
-      const msg = decision.reason === 'untrusted' ? 'no run: no message from anyone this agent acts for' : 'no run: the agent was not addressed'
+      const botsOnly = decision.items.every((i) => i.author.class === 'bot')
+      const msg = botsOnly ? 'no run: bot or app message, ignored' : decision.reason === 'untrusted' ? 'no run: no message from anyone this agent acts for' : 'no run: the agent was not addressed'
       if (decision.reason === 'untrusted' && fresh.length)
         this.o.log.warn(`${msg}: verified people who are not the configured owner (if one of them is you, owner.actor is wrong: remove it or set it to your ID)`, fields)
       else this.o.log.info(msg, fields)
